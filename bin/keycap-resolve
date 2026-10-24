@@ -26,7 +26,10 @@ set -uo pipefail
 # user can place anything inside it. That is defence in depth: the open flags
 # in keycap-cache.py are what actually make the cache safe to touch.
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy/keycap"
-CACHE_HELPER="${BASH_SOURCE[0]%/*}/keycap-cache.py"
+# Absolute, so the re-exec below and the helper lookup both work when the
+# script was started by a relative name (`cd bin; bash keycap-resolve`).
+SELF=$(realpath -- "${BASH_SOURCE[0]}" 2>/dev/null) || SELF="${BASH_SOURCE[0]}"
+CACHE_HELPER="${SELF%/*}/keycap-cache.py"
 KEYBINDINGS_SCRIPT="$(command -v omarchy-menu-keybindings 2>/dev/null || true)"
 
 # Ceilings. Everything this script reads is local and ordinarily small; these
@@ -35,6 +38,7 @@ KEYBINDINGS_SCRIPT="$(command -v omarchy-menu-keybindings 2>/dev/null || true)"
 # unbounded memory in the long-lived shell process that consumes the output.
 OVERALL_TIMEOUT=20     # seconds for the whole resolve
 STEP_TIMEOUT=8         # seconds for any single external step
+BROWSER_TIMEOUT=3      # seconds for xdg-settings, which normally takes ~0.5
 CACHE_MAX_BYTES=1048576
 OUTPUT_MAX_BYTES=524288
 MAX_BINDS=2000
@@ -51,7 +55,7 @@ emit_empty() {
 # output as an empty result, so the menu renders as it did before.
 if [[ -z ${KEYCAP_DEADLINE:-} ]] && command -v timeout >/dev/null 2>&1; then
   export KEYCAP_DEADLINE=1
-  exec timeout -k 3 "$OVERALL_TIMEOUT" "$0" ${1+"$@"}
+  exec timeout -k 3 "$OVERALL_TIMEOUT" "${BASH:-bash}" "$SELF" ${1+"$@"}
 fi
 
 command -v lua >/dev/null 2>&1 || emit_empty
@@ -60,30 +64,122 @@ command -v jq >/dev/null 2>&1 || emit_empty
 
 # Bound any single external step as well, so one wedged command cannot eat the
 # whole deadline and starve the rest.
-step() {
+step_for() {
+  local seconds="$1"
+  shift
   if command -v timeout >/dev/null 2>&1; then
-    timeout -k 2 "$STEP_TIMEOUT" "$@"
+    timeout -k 2 "$seconds" "$@"
   else
     "$@"
   fi
 }
 
+step() {
+  step_for "$STEP_TIMEOUT" "$@"
+}
+
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/keycap-resolve.XXXXXX") || emit_empty
 trap 'rm -rf "$workdir"' EXIT
+
+# ---------------------------------------------------------------- bind records
+
+# The shim lives in a `lua -E - <<'LUA' ... LUA` heredoc inside
+# build_lua_bind_cache. Any flags between `lua` and the heredoc are accepted,
+# so the extraction survives upstream adding or dropping one.
+awk '/^[[:space:]]*lua([[:space:]]+-[A-Za-z]*)*[[:space:]]*<<.LUA.$/{f=1;next} f&&/^LUA$/{exit} f' \
+  "$KEYBINDINGS_SCRIPT" >"$workdir/shim.lua" 2>/dev/null
+[[ -s $workdir/shim.lua ]] || emit_empty
+
+# -E as upstream: LUA_INIT and LUA_PATH from the environment stay out of a scan
+# that loads the user's config.
+step lua -E "$workdir/shim.lua" 2>/dev/null | head -n "$MAX_BINDS" >"$workdir/binds.tsv"
+[[ -s $workdir/binds.tsv ]] || emit_empty
+
+# ------------------------------------------------------------ what is scanned
+
+# Every applications directory a desktop entry can come from, nearest first,
+# each listed once. Flatpak's export dirs are normally on XDG_DATA_DIRS
+# already; they are named here as well so a session that lost them still sees
+# Flatpak apps.
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+APP_DIRS=()
+add_app_dir() {
+  local dir="$1" seen
+  [[ -n $dir ]] || return 0
+  for seen in "${APP_DIRS[@]}"; do
+    [[ $seen == "$dir" ]] && return 0
+  done
+  APP_DIRS+=("$dir")
+}
+add_app_dir "$DATA_HOME/applications"
+IFS=: read -r -a data_dirs <<<"${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+for dir in "${data_dirs[@]}"; do
+  [[ -n $dir ]] && add_app_dir "$dir/applications"
+done
+add_app_dir "$DATA_HOME/flatpak/exports/share/applications"
+add_app_dir "/var/lib/flatpak/exports/share/applications"
+
+DESKTOP_FILES=()
+for dir in "${APP_DIRS[@]}"; do
+  [[ -d $dir ]] || continue
+  for file in "$dir"/*.desktop; do
+    [[ -f $file ]] && DESKTOP_FILES+=("$file")
+  done
+done
+# A pathological tree is truncated rather than walked to exhaustion.
+(( ${#DESKTOP_FILES[@]} > MAX_DESKTOP_FILES )) &&
+  DESKTOP_FILES=("${DESKTOP_FILES[@]:0:MAX_DESKTOP_FILES}")
+
+# The files xdg-terminals.list is read from, nearest first.
+TERMINAL_LISTS=("$CONFIG_HOME/xdg-terminals.list")
+IFS=: read -r -a config_dirs <<<"${XDG_CONFIG_DIRS:-/etc/xdg}"
+for dir in "${config_dirs[@]}"; do
+  [[ -n $dir ]] && TERMINAL_LISTS+=("$dir/xdg-terminals.list")
+done
+
+# Where the default browser is recorded: every mimeapps.list xdg-settings and
+# xdg-mime consult, desktop-specific variants included.
+MIMEAPPS_LISTS=()
+for dir in "$CONFIG_HOME" "${config_dirs[@]}" "$DATA_HOME/applications" "${data_dirs[@]/%//applications}"; do
+  [[ -n $dir ]] || continue
+  for file in "$dir"/mimeapps.list "$dir"/*-mimeapps.list; do
+    [[ -f $file ]] && MIMEAPPS_LISTS+=("$file")
+  done
+done
 
 # ------------------------------------------------------------------- the cache
 
 # Resolving costs a second or two, and the launcher asks on every open. The
-# answer only moves when a binding or an installed application does, so key the
-# cache on both.
+# answer is a function of the replayed bindings, the desktop entries, the
+# default browser and the terminal list, so the key is built from exactly
+# those: the shim's own output (hyprctl only reports an opaque id for Lua
+# bindings, and a directory mtime misses an edit to a file inside it), the name,
+# mtime and size of every desktop file scanned, and the contents of the
+# mimeapps.list and xdg-terminals.list files.
+print_files() {
+  local file
+  for file in "$@"; do
+    [[ -f $file && -r $file ]] || continue
+    printf '== %s\n' "$file"
+    head -c 65536 -- "$file" 2>/dev/null
+    printf '\n'
+  done
+}
+
 cache_signature() {
   {
-    printf 'v2\n'
-    step hyprctl binds 2>/dev/null
-    stat -c '%n %Y' \
-      "${XDG_DATA_HOME:-$HOME/.local/share}/applications" \
-      /usr/share/applications \
-      "$HOME/.config/hypr" 2>/dev/null
+    printf 'v3\n'
+    printf -- '-- binds\n'
+    cat -- "$workdir/binds.tsv"
+    printf -- '-- apps\n'
+    printf '%s\n' "${APP_DIRS[@]}"
+    (( ${#DESKTOP_FILES[@]} )) && stat -c '%n %Y %s' -- "${DESKTOP_FILES[@]}" 2>/dev/null
+    printf -- '-- browser\n'
+    printf '%s\n' "${BROWSER:-}"
+    print_files "${MIMEAPPS_LISTS[@]}"
+    printf -- '-- terminal\n'
+    print_files "${TERMINAL_LISTS[@]}"
   } | sha256sum | awk '{ print $1 }'
 }
 
@@ -108,7 +204,7 @@ write_cache() {
 cache_file=""
 if [[ ${1:-} != "--no-cache" ]] && cache_ready; then
   signature=$(cache_signature)
-  if [[ -n $signature ]]; then
+  if [[ $signature =~ ^[0-9a-f]{64}$ ]]; then
     cache_file="$CACHE_DIR/$signature.json"
     # Straight to stdout: the helper prints only after every check has passed,
     # so nothing partial escapes, and no 1 MiB shell variable is needed.
@@ -118,60 +214,34 @@ if [[ ${1:-} != "--no-cache" ]] && cache_ready; then
   fi
 fi
 
-# ---------------------------------------------------------------- bind records
-
-# The shim lives in a `lua <<'LUA' ... LUA` heredoc inside build_lua_bind_cache.
-awk "/^ *lua <<.LUA.\$/{f=1;next} f&&/^LUA\$/{exit} f" \
-  "$KEYBINDINGS_SCRIPT" >"$workdir/shim.lua" 2>/dev/null
-[[ -s $workdir/shim.lua ]] || emit_empty
-
-step lua "$workdir/shim.lua" 2>/dev/null | head -n "$MAX_BINDS" >"$workdir/binds.tsv"
-[[ -s $workdir/binds.tsv ]] || emit_empty
-
 # ------------------------------------------------------------- desktop entries
 
-# id<TAB>Name<TAB>Exec for every visible application, nearest XDG dir first.
+# id<TAB>Name<TAB>Exec for every visible application. The first file seen for
+# an id wins outright, as in XDG: a user copy marked NoDisplay hides the
+# system one rather than letting it through.
 collect_desktop_entries() {
-  local dir file id
-  local -a dirs=("${XDG_DATA_HOME:-$HOME/.local/share}/applications")
-  local search="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-
-  IFS=: read -r -a extra <<<"$search"
-  for dir in "${extra[@]}"; do
-    [[ -n $dir ]] && dirs+=("$dir/applications")
-  done
-
-  local -a files=()
-  for dir in "${dirs[@]}"; do
-    [[ -d $dir ]] || continue
-    for file in "$dir"/*.desktop; do
-      [[ -f $file ]] && files+=("$file")
-    done
-  done
-  (( ${#files[@]} )) || return 0
-  # A pathological tree is truncated rather than walked to exhaustion.
-  (( ${#files[@]} > MAX_DESKTOP_FILES )) && files=("${files[@]:0:MAX_DESKTOP_FILES}")
+  (( ${#DESKTOP_FILES[@]} )) || return 0
 
   # One pass over every file: a per-file awk costs seconds on a full XDG tree.
   step awk '
     function flush() {
-      if (id != "" && !skip && name != "") printf "%s\t%s\t%s\n", id, name, exec
+      if (id != "" && !dup && !skip && name != "") printf "%s\t%s\t%s\n", id, name, exec
     }
     FNR == 1 {
       flush()
       id = FILENAME; sub(/^.*\//, "", id); sub(/\.desktop$/, "", id)
+      dup = (id in seen); seen[id] = 1
       entry = 0; skip = 0; name = ""; exec = ""
     }
     /^\[/ { entry = ($0 == "[Desktop Entry]"); next }
     !entry { next }
     /^NoDisplay[[:space:]]*=[[:space:]]*true/ { skip = 1; next }
     /^Hidden[[:space:]]*=[[:space:]]*true/ { skip = 1; next }
-    /^Name[[:space:]]*=/ { if (name == "") { sub(/^Name[[:space:]]*=[[:space:]]*/, ""); name = $0 } next }
-    /^Exec[[:space:]]*=/ { if (exec == "") { sub(/^Exec[[:space:]]*=[[:space:]]*/, ""); exec = $0 } next }
+    /^Name[[:space:]]*=/ { if (name == "") { sub(/^Name[[:space:]]*=[[:space:]]*/, ""); gsub(/\t/, " "); name = $0 } next }
+    /^Exec[[:space:]]*=/ { if (exec == "") { sub(/^Exec[[:space:]]*=[[:space:]]*/, ""); gsub(/\t/, " "); exec = $0 } next }
     END { flush() }
-  ' "${files[@]}"
+  ' "${DESKTOP_FILES[@]}"
 }
-
 
 collect_desktop_entries >"$workdir/apps.tsv" 2>/dev/null || : >"$workdir/apps.tsv"
 
@@ -209,7 +279,7 @@ declare -A RESOLVED=()
 default_browser_app() {
   local desktop
   if [[ -z ${RESOLVED[browser]+set} ]]; then
-    desktop=$(xdg-settings get default-web-browser 2>/dev/null)
+    desktop=$(step_for "$BROWSER_TIMEOUT" xdg-settings get default-web-browser 2>/dev/null)
     RESOLVED[browser]="${desktop%.desktop}"
   fi
   [[ -n ${RESOLVED[browser]} ]] || return 1
@@ -229,7 +299,7 @@ default_terminal_app() {
 
 resolve_terminal_app() {
   local list line candidate
-  for list in "${XDG_CONFIG_HOME:-$HOME/.config}/xdg-terminals.list" /etc/xdg/xdg-terminals.list; do
+  for list in "${TERMINAL_LISTS[@]}"; do
     [[ -r $list ]] || continue
     while read -r line; do
       [[ -n $line && $line != \#* ]] || continue
@@ -267,11 +337,15 @@ render_key() {
   case "$key" in
     "" | mouse:* | XF86*) return 1 ;;
     code:*)
-      # Same fallback table omarchy-menu-keybindings uses for the number row.
+      # Keycodes on a US layout, the same keys omarchy-menu-keybindings names.
+      # Anything else (code:201, the Copilot key, only duplicates Super+Space)
+      # is left out.
       case "${key#code:}" in
         10) key="1" ;; 11) key="2" ;; 12) key="3" ;; 13) key="4" ;; 14) key="5" ;;
         15) key="6" ;; 16) key="7" ;; 17) key="8" ;; 18) key="9" ;; 19) key="0" ;;
-        20) key="-" ;; 21) key="=" ;; 59) key="," ;; 60) key="." ;; 61) key="/" ;;
+        20) key="-" ;; 21) key="=" ;; 34) key="[" ;; 35) key="]" ;; 47) key=";" ;;
+        48) key="'" ;; 49) key="~" ;; 51) key="\\" ;;
+        59) key="," ;; 60) key="." ;; 61) key="/" ;;
         *) return 1 ;;
       esac
       ;;
@@ -294,6 +368,16 @@ render_key() {
     RIGHT) key="→" ;;
     UP) key="↑" ;;
     DOWN) key="↓" ;;
+    GRAVE) key="~" ;;
+    BRACKETLEFT) key="[" ;;
+    BRACKETRIGHT) key="]" ;;
+    SEMICOLON) key=";" ;;
+    APOSTROPHE) key="'" ;;
+    BACKSLASH) key="\\" ;;
+    MOUSE_DOWN) key="Scroll↓" ;;
+    MOUSE_UP) key="Scroll↑" ;;
+    ALT_R) key="AltGr" ;;
+    ALT_L) key="Alt" ;;
     *) [[ ${#key} == 1 ]] && key="${key^^}" ;;
   esac
 
@@ -321,21 +405,33 @@ claim() {
 }
 
 # Strips the wrappers Omarchy puts in front of the command that matters.
+# MenuModel.normalizeCommand does the same to a row's action, in the same
+# order, so both sides of the byCmd lookup agree; tests/ holds them to it.
 normalize_command() {
   local cmd="$1"
-  cmd="${cmd#uwsm-app -- }"
-  cmd="${cmd#setsid }"
   # Collapse whitespace without leaving bash: two subprocesses per binding puts
   # seconds on a run over two hundred of them.
   cmd="${cmd//$'\t'/ }"
   cmd="${cmd//$'\n'/ }"
+  cmd="${cmd//$'\x1f'/ }"
   while [[ $cmd == *"  "* ]]; do cmd="${cmd//  / }"; done
   cmd="${cmd# }"
   cmd="${cmd% }"
+  cmd="${cmd#uwsm-app -- }"
+  cmd="${cmd#setsid }"
   CMD_OUT="$cmd"
 }
 
-while IFS=$'\t' read -r modmask description key kind arg; do
+# A submenu binding on current Omarchy: hl.dsp.global("omarchy:menu.<route>").
+ROUTE_GLOBAL_RE=$'^hl\\.dsp\\.global\\(["\']omarchy:menu\\.([A-Za-z0-9._-]+)["\']\\)$'
+# The same binding as an older or hand-written exec: omarchy-menu toggle <route>.
+ROUTE_EXEC_RE='^omarchy-menu[[:space:]]+toggle([[:space:]]+([^[:space:]]+))?$'
+
+
+# The shim separates fields with tabs. Tab is whitespace to `read`, which folds
+# a run of them into one and would shift every field after an empty one, so
+# they are swapped for \x1f first, which `read` splits on one at a time.
+while IFS=$'\x1f' read -r modmask description key kind arg; do
   [[ -n ${description:-} ]] || continue
 
   render_key "${key:-}" || continue
@@ -349,13 +445,20 @@ while IFS=$'\t' read -r modmask description key kind arg; do
   # "Capture menu" opens the row labelled "Capture".
   [[ $desc_lower == *" menu" ]] && claim "byName" "${desc_lower% menu}" "$combo" "$rank"
 
-  [[ ${kind:-} == "exec" && -n ${arg:-} ]] || continue
+  [[ -n ${arg:-} ]] || continue
+
+  if [[ ${kind:-} == "lua" ]]; then
+    [[ $arg =~ $ROUTE_GLOBAL_RE ]] && claim "byRoute" "${BASH_REMATCH[1]}" "$combo" "$rank"
+    continue
+  fi
+
+  [[ ${kind:-} == "exec" ]] || continue
   normalize_command "$arg"
   command_line="$CMD_OUT"
   claim "byCmd" "$command_line" "$combo" "$rank"
 
   # A submenu binding names the route it opens.
-  if [[ $command_line =~ ^omarchy-menu[[:space:]]+toggle([[:space:]]+([^[:space:]]+))?$ ]]; then
+  if [[ $command_line =~ $ROUTE_EXEC_RE ]]; then
     route="${BASH_REMATCH[2]:-root}"
     claim "byRoute" "$route" "$combo" "$rank"
     continue
@@ -381,6 +484,15 @@ while IFS=$'\t' read -r modmask description key kind arg; do
     fi
   fi
 
+  # A bare launch: `uwsm-app -- obsidian`, reduced to `obsidian` above.
+  first_word="${command_line%% *}"
+  if [[ $first_word =~ ^[A-Za-z0-9._-]+$ && $first_word != omarchy-* ]]; then
+    if app_id=$(app_by_binary "$first_word") && [[ -n $app_id ]]; then
+      claim "byApp" "$app_id" "$combo" "$rank"
+      continue
+    fi
+  fi
+
   # omarchy-launch-<slug> [args]
   if [[ $command_line =~ ^omarchy-launch-([a-z0-9-]+) ]]; then
     slug="${BASH_REMATCH[1]}"
@@ -394,7 +506,7 @@ while IFS=$'\t' read -r modmask description key kind arg; do
     esac
     [[ -n $app_id ]] && claim "byApp" "$app_id" "$combo" "$rank"
   fi
-done <"$workdir/binds.tsv"
+done < <(tr '\t' '\037' <"$workdir/binds.tsv")
 
 # --------------------------------------------------------------------- packing
 

@@ -9,10 +9,10 @@ type three letters, and the shortcut is sitting next to the name.
 ![Keycap showing keybinding hints in the Omarchy menu](preview.png)
 
 ```
-Chromium              Super+Shift+B
+YouTube               Super+Shift+Y
 Screenshot                    Print
 Capture                Super+Ctrl+C
-Apps                Super+Alt+Space
+System                    Super+Esc
 ```
 
 You stop looking things up, and you start noticing the shortcut for the thing
@@ -27,7 +27,8 @@ binding simply show nothing.
 ## How it finds them
 
 `hyprctl binds` reports every Omarchy binding as dispatcher `__lua` with an
-opaque argument, so the command behind a key is not visible there. Keycap
+opaque argument, so the command behind a key is not visible there, and Keycap
+does not ask it. Keycap
 recovers it the way `omarchy-menu-keybindings` does: `bin/keycap-resolve`
 replays `~/.config/hypr/hyprland.lua` through a shim that records nothing but
 the `bind` calls. The shim is lifted out of the installed Omarchy script at run
@@ -37,15 +38,23 @@ Each binding is then matched against the row it belongs to, most precise first:
 
 | Map | Keyed on | Reaches |
 | --- | --- | --- |
-| `byApp` | desktop entry id | Chromium, Files, Docker, YouTube, WhatsApp, Google Maps |
-| `byCmd` | the exact command the row runs | Screenshot, Transcode, Lock, Keybindings |
-| `byRoute` | the submenu a binding opens | Apps, System, Capture, Theme, Share |
+| `byApp` | desktop entry id | Browser, Files, Obsidian, YouTube, WhatsApp, Google Maps |
+| `byCmd` | the command the row runs | Screenshot, Transcode, Lock, Keybindings |
+| `byRoute` | the submenu a binding opens | System, Capture, Theme, Share, Hardware, Toggle |
 | `byName` | the binding's own description | everything else, by name |
+
+Commands are compared after the same normalization on both sides (whitespace
+folded, a leading `uwsm-app -- ` or `setsid ` dropped). Submenu bindings are
+recognized in the form current Omarchy writes them,
+`hl.dsp.global("omarchy:menu.<route>")`, as well as the older
+`omarchy-menu toggle <route>`.
 
 Web apps match on the URL their `.desktop` entry and their binding share.
 `omarchy-launch-browser` and `omarchy-launch-terminal` are resolved through
-`xdg-settings` and `xdg-terminals.list`, so the hint lands on **Chromium** and
-**foot** rather than on a row named "Browser".
+`xdg-settings` and `xdg-terminals.list`, so the hint lands on the desktop entry
+that is actually your default: on current Omarchy that is its own `Browser`
+entry (`omarchy-browser.desktop`) and, for the terminal, the first entry of
+`xdg-terminals.list` (for example **foot**).
 
 Run the resolver on its own to see what Keycap will show:
 
@@ -53,9 +62,15 @@ Run the resolver on its own to see what Keycap will show:
 ~/.config/omarchy/plugins/io.github.maxmad75.keycap/bin/keycap-resolve | jq
 ```
 
-First run takes about a second and a half. After that it answers in ~50 ms from
-a cache keyed on `hyprctl binds` plus your application directories, so a rebind
-shows up the next time you open the menu.
+First run takes about a second and a half. After that it answers in ~150 ms
+from a cache keyed on the replayed bindings themselves, every desktop file it
+scans (name, mtime and size, Flatpak export directories included), your
+`mimeapps.list` files and `xdg-terminals.list`. A rebind in
+`~/.config/hypr`, a new or edited app, or a different default browser or
+terminal therefore shows up the next time you open the menu. The key does not
+cover state outside those files (for example `$TERMINAL` or a browser default
+held only in a desktop-specific database); run the resolver with `--no-cache`,
+or clear the cache as below, if a hint looks stale.
 
 ## Install
 
@@ -73,8 +88,10 @@ the old code until it restarts.
 Keycap is a fork of Omarchy's own menu plugin and declares
 `omarchy.clonedFrom: "omarchy.menu"`. Enabling it therefore does what any
 Omarchy clone does: `omarchy.menu` moves to `disabledPlugins` in
-`~/.config/omarchy/shell.json`, and `Super+Space` routes here instead. Nothing
-else in your configuration is touched, and Keycap itself never writes to it.
+`~/.config/omarchy/shell.json`, `Super+Space` routes here instead, and the
+`omarchy.menu` entry in the bar layout of that same file is replaced in place
+by Keycap's widget (same slot, same icon, same clicks). Those are the host's changes on enable; Keycap itself never writes to
+your configuration. The only thing it writes is its cache.
 
 ## Remove
 
@@ -87,14 +104,15 @@ That restores `omarchy.menu` and your original `Super+Space`. The only other
 thing Keycap leaves behind is its cache:
 
 ```bash
-rm -f ~/.cache/omarchy/keycap-*.json
+rm -rf ~/.cache/omarchy/keycap
 ```
 
 ## Know before you install
 
 **Keycap replaces the Omarchy menu with a fork of it.** The menu is roughly
-1,400 lines of Quickshell QML, and this repository carries a copy taken from
-Omarchy 4.0.0. Improvements Omarchy makes to its own menu will not reach you
+1,700 lines of Quickshell QML, and this repository carries a copy rebased on
+Omarchy 4.5.0rc1 (disabled rows, translations, the languages provider,
+multi-select and IME input included). Improvements Omarchy makes to its own menu will not reach you
 while Keycap is enabled, and after a large `omarchy update` the fork can drift.
 If the menu misbehaves after an update, diff it against
 `/usr/share/omarchy/shell/plugins/menu/` before assuming Keycap is at fault —
@@ -133,13 +151,23 @@ exactly as it did before.
 
 ## Requirements
 
-Omarchy 4 (Quattro) with `omarchy-shell`. The resolver uses `hyprctl`, `lua`,
-`jq`, `xdg-settings` and `omarchy-menu-keybindings`, and the cache helper uses
+Omarchy 4.5 with `omarchy-shell`. The resolver uses `lua`, `jq`,
+`xdg-settings` and `omarchy-menu-keybindings`, and the cache helper uses
 `python3` — all of which a stock Omarchy install already has (`uwsm`, which
 launches everything on the desktop, depends on python itself). No network
 access, no other external dependencies. If `python3` is missing the cache is
 skipped and every menu open pays the full resolve; if anything else is missing,
 the resolver returns empty maps and the menu renders exactly as it did before.
+
+## Development
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover tests
+```
+
+The tests run the resolver against fixture bindings in a throwaway `HOME` and
+cache, and need `lua`, `jq` and coreutils; the JS half of the normalization
+check also needs `node`.
 
 ## License
 

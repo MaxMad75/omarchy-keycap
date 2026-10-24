@@ -32,6 +32,16 @@ CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 def ensure_dir(path):
     """A directory this user owns, that only this user may enter."""
+    # The parent ($XDG_CACHE_HOME/omarchy) is missing on a fresh account, and
+    # os.mkdir alone would then leave the cache off for good. Parents created
+    # here are private too; ones that already exist are left as they are.
+    parent = os.path.dirname(os.path.normpath(path))
+    if parent:
+        try:
+            os.makedirs(parent, 0o700, exist_ok=True)
+        except OSError:
+            return 1
+
     try:
         os.mkdir(path, 0o700)
     except FileExistsError:
