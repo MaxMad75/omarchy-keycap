@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1
+
+- The menu card now widens (up to the existing wide width) when a label and its hint would not fit side by side, so a label is never cut off by its hint (for example Trigger > Clipboard History). Views without hints keep their stock width.
+
 ## 1.2.0
 
 ### Compatibility & UI (Omarchy 4.6.0)

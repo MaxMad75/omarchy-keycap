@@ -179,7 +179,12 @@ Item {
   property int layoutSerial: 0
   // Menus whose rows carry long labels get the wide card.
   readonly property var wideMenus: ({ "trigger.capture.screenrecord": true, "appearance.font": true, "update.kernel": true })
-  property int cardWidth: Math.min(root.dmenuActive ? Style.space(root.dmenuWidth) : (root.wideMenus[root.activeMenu] === true ? Style.space(520) : Style.space(300)), panel.width - Style.gapsOut * 2)
+  // Keycap: a view whose hints would squeeze a label grows the card to
+  // hintWidthNeed, never past the wide width; one without hints keeps the
+  // upstream width exactly. hintWidthNeed is computed from the rows alone,
+  // never from the card, so there is no binding loop.
+  property int cardWidth: Math.min(root.dmenuActive ? Style.space(root.dmenuWidth) : Math.max(root.wideMenus[root.activeMenu] === true ? Style.space(520) : Style.space(300), Math.min(root.hintWidthNeed, Style.space(520))), panel.width - Style.gapsOut * 2)
+  property int hintWidthNeed: 0
   property int visibleRowsHeight: root.dmenuActive ? dmenuRowListHeight(layoutSerial, filterText) : rowListHeight(layoutSerial, filterText, searchDivider)
   property int cardHeight: root.dmenuActive
     ? Math.min(contentMargin * 2 + headerHeight + (mode === "input" ? 0 : contentSpacing + visibleRowsHeight), panel.height - Style.gapsOut * 2)
@@ -859,6 +864,7 @@ Item {
     for (var h = 0; h < rows.length; h++) rows[h].shortcut = root.rowShortcut(rows[h])
 
     root.displayRows = rows
+    root.updateHintWidthNeed()
     if (rows.length > 0) displayModel.append(rows)
     layoutSerial += 1
 
@@ -876,6 +882,48 @@ Item {
     if (stamp === root.shortcutIndexStamp) return
     root.shortcutIndexStamp = stamp
     root.shortcutByItem = MenuModel.shortcutIndex(root.items, root.itemOrder, root.shortcuts)
+  }
+
+  // Keycap: the card width at which no row's label has to elide because of
+  // its hint: the delegate's left inset, icon, label, hint and trail (chevron
+  // or uninstall button) plus the card's own insets, mirroring the delegate
+  // geometry below. Measured with FontMetrics once per change of the rows,
+  // not per frame. A row's Alt stand-in counts too, since it shows in place.
+  function rowWidthNeed(isApp, hasIcon, label, hint) {
+    if (!hint) return 0
+    var left = hasIcon
+      ? root.rowReservedBorderLeft + Style.space(8) + Style.space(36) + Style.space(6)
+      : root.rowReservedBorderLeft + Style.space(18)
+    var trailWidth = isApp ? uninstallProbe.width : Style.space(14)
+    return left
+      + Math.ceil(labelMetrics.advanceWidth(label)) + 2
+      + Style.space(6)
+      + Math.ceil(hintMetrics.advanceWidth(hint)) + Style.space(4)
+      + trailWidth + root.rowReservedBorderRight + Style.space(8)
+  }
+
+  function updateHintWidthNeed() {
+    if (root.dmenuActive) {
+      root.hintWidthNeed = 0
+      return
+    }
+    var need = 0
+    var rows = root.displayRows
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i]
+      var isApp = row.kind === "app"
+      var hasIcon = String(row.icon || "").length > 0 || isApp
+      need = Math.max(need, root.rowWidthNeed(isApp, hasIcon, row.label, row.shortcut))
+      if (row.kind === "action") {
+        var variant = root.altVariantFor(row.itemId)
+        if (variant) need = Math.max(need, root.rowWidthNeed(false, String(variant.icon || "").length > 0, root.labelFor(variant), root.shortcutForId(variant.id)))
+      }
+    }
+    var width = need > 0 ? Math.ceil(need + card.contentLeftInset + card.contentRightInset) : 0
+    // While a search is typed the card only grows, so it does not twitch
+    // with every keystroke; leaving the search measures afresh.
+    if (root.filterText.trim()) width = Math.max(width, root.hintWidthNeed)
+    root.hintWidthNeed = width
   }
 
   function shortcutForId(id) {
@@ -900,6 +948,7 @@ Item {
       rows[i].shortcut = next
       displayModel.setProperty(i, "shortcut", next)
     }
+    root.updateHintWidthNeed()
   }
 
   function loadShortcuts() {
@@ -1390,6 +1439,28 @@ Item {
   // Not exec'd directly: the shell host failed to start the script that way
   // ("binary could not be found") although it is executable. The command is
   // set by loadShortcuts.
+  // Keycap: what updateHintWidthNeed measures with, in the delegate's fonts.
+  FontMetrics {
+    id: labelMetrics
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.heading
+    font.weight: Font.Medium
+  }
+  FontMetrics {
+    id: hintMetrics
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.caption
+  }
+  // Never shown: sized exactly as a row's uninstall button, which takes the
+  // place of the chevron on app rows.
+  PanelActionButton {
+    id: uninstallProbe
+    visible: false
+    iconText: "󰆴"
+    fontFamily: root.fontFamily
+  }
+  onFontFamilyChanged: Qt.callLater(root.updateHintWidthNeed)
+
   Process {
     id: shortcutProc
     property string collected: ""
