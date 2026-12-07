@@ -39,11 +39,19 @@ function normalizeItem(id, raw) {
     searchTerms: normalizeAliases(value.searchTerms),
     when: value.when || "",
     checked: value.checked || "",
-    disabled: value.disabled || ""
+    disabled: value.disabled || "",
+    alt: value.alt || ""
   }
 }
 
 function parseMenuJsonc(raw) {
+  return readMenuJsonc(raw) || []
+}
+
+// Like parseMenuJsonc, but null when the text is not a menu at all: what a
+// reader sees of a file caught mid-write by an update, a checkout or an
+// editor's save. A file of nothing but comments is still an empty menu.
+function readMenuJsonc(raw) {
   var stripped = stripJsonc(raw)
   if (!stripped.trim()) return []
 
@@ -51,9 +59,9 @@ function parseMenuJsonc(raw) {
   try {
     parsed = JSON.parse(stripped)
   } catch (e) {
-    return []
+    return null
   }
-  if (typeof parsed !== "object" || parsed === null) return []
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null
 
   var source = (parsed.items && typeof parsed.items === "object" && !Array.isArray(parsed.items))
     ? parsed.items
@@ -65,6 +73,17 @@ function parseMenuJsonc(raw) {
     out.push(normalizeItem(id, entry))
   }
   return out
+}
+
+// The rows a watched menu file leaves after a read. An update, a checkout or
+// an editor's save can be read mid-write, and that read must not replace good
+// rows with nothing, so it keeps the previous ones until a later read finds
+// the file whole. The shipped menu is never legitimately empty, so for it
+// (required) an empty read is mid-write too.
+function keepMenuRows(previous, raw, required) {
+  var items = readMenuJsonc(raw)
+  if (!items || (required && items.length === 0)) return previous
+  return items
 }
 
 // The root row has no JSONC entry, so the merge injects it when neither
@@ -92,7 +111,7 @@ function mergeMenuSources(defaultItems, userItems, rootLabel) {
   }
 
   if (!nextItems.root) {
-    nextItems.root = { id: "root", parent: "", kind: "menu", icon: "", iconFont: "", label: (typeof rootLabel === "string" && rootLabel) ? rootLabel : "Go", title: "", target: "", description: "", aliases: [], searchTerms: [], when: "", checked: "", disabled: "", action: "", provider: "" }
+    nextItems.root = { id: "root", parent: "", kind: "menu", icon: "", iconFont: "", label: (typeof rootLabel === "string" && rootLabel) ? rootLabel : "Go", title: "", target: "", description: "", aliases: [], searchTerms: [], when: "", checked: "", disabled: "", action: "", provider: "", alt: "" }
     nextOrder.unshift("root")
   }
   for (var k3 = 0; k3 < nextOrder.length; k3++) nextItems[nextOrder[k3]].order = k3
@@ -260,6 +279,34 @@ function childCount(items, itemOrder, id) {
   return count
 }
 
+// `alt:` names another action entry that stands in for this row while
+// Alt is held: Reboot becomes Reboot to BIOS. The stand-in is an ordinary
+// entry, so it translates, searches, and routes like any other; it is only
+// kept out of its submenu's list, where it would duplicate the row it
+// replaces. A stand-in whose `when:` fails, or whose `disabled:` succeeds,
+// leaves the row as it is.
+function altVariant(items, whenResults, disabledResults, entry) {
+  if (!entry || !entry.alt) return null
+  var variant = item(items, entry.alt)
+  if (!variant || variant.kind !== "action") return null
+  if (variant.when && whenResults && whenResults[variant.id] === false) return null
+  if (isDisabled(disabledResults, variant)) return null
+  return variant
+}
+
+// Only an action can stand in, so a reference to anything else (a submenu,
+// a missing id) hides nothing.
+function altVariantIds(items, itemOrder) {
+  var ids = {}
+  var order = Array.isArray(itemOrder) ? itemOrder : []
+  for (var i = 0; i < order.length; i++) {
+    var entry = item(items, order[i])
+    var variant = entry && entry.alt ? item(items, entry.alt) : null
+    if (variant && variant.kind === "action") ids[variant.id] = true
+  }
+  return ids
+}
+
 function isVisible(items, itemOrder, whenResults, entry, depth) {
   if (!entry) return false
   if (entry.when && whenResults && whenResults[entry.id] === false) return false
@@ -304,18 +351,35 @@ function leafIdFor(id) {
   return parts.length > 0 ? parts[parts.length - 1] : id
 }
 
+function snapshotTitleParts(title) {
+  var match = /^(Snapshot [0-9]+) \((.+)\)$/.exec(title)
+  if (!match) return [title, ""]
+  var separator = match[2].lastIndexOf(" · ")
+  if (separator < 0) return [match[1], match[2]]
+  return [match[1], match[2].slice(separator + 3) + " · " + match[2].slice(0, separator)]
+}
+
 function nameSearchText(entry) {
   if (!entry) return ""
   var aliases = []
   var values = (Array.isArray(entry.aliases) ? entry.aliases : []).concat(Array.isArray(entry.searchTerms) ? entry.searchTerms : [])
   for (var i = 0; i < values.length; i++) aliases.push(searchableToken(values[i]))
-  return [entry.label, searchableToken(leafIdFor(entry.id)), aliases.join(" ")].join(" ").toLowerCase()
+  return [entry.label, entry.snapshotTitle || "", searchableToken(leafIdFor(entry.id)), aliases.join(" ")].join(" ").toLowerCase()
 }
 
 function termInSearchWords(term, text) {
   var words = String(text || "").toLowerCase().split(/\s+/)
   for (var i = 0; i < words.length; i++) {
     if (words[i] === term) return true
+  }
+  return false
+}
+
+function termPrefixesWord(term, text) {
+  if (!term) return false
+  var words = String(text || "").toLowerCase().split(/\s+/)
+  for (var i = 0; i < words.length; i++) {
+    if (words[i].indexOf(term) === 0) return true
   }
   return false
 }
@@ -358,16 +422,22 @@ function searchScore(items, entry, query) {
   // for Zen Browser) beats exact-labeled menu entries like Install > Zen.
   else if (entry.kind === "app" && label.split(/\s+/).indexOf(needle) >= 0) score = 0
   else if (label.indexOf(needle) === 0) score = 10
+  // "chro" in "Google Chrome" is a word prefix, not a label prefix, so it
+  // would otherwise score as a contains-match and lose to Setup > Chrome.
+  // Just under a label prefix, so "vi" still puts Vim above Document Viewer.
+  else if (entry.kind === "app" && termPrefixesWord(needle, label)) score = 12
   else if (label.indexOf(needle) >= 0) score = 30
   else if (nameText.indexOf(needle) >= 0) score = 40
   else if (descriptionTextMatches(needle, descriptionText)) score = 60
 
-  if (entry.kind === "menu" || entry.kind === "link") score -= 2
   // App rows sort after all menu items, so they lose the tiebreak below to an
   // equal match. Outrank those, but stay inside the tier so better ones win.
   if (entry.kind === "app") score -= 5
 
-  return score * 1000 + depthFor(items, entry.id) * 25 + entry.order
+  // Within a tier, a shallower entry wins ("abou" finds System > About before
+  // Appearance > Branding > About); at equal depth a submenu beats an action.
+  var opensMenu = entry.kind === "menu" || entry.kind === "link"
+  return score * 10000000 + depthFor(items, entry.id) * 100000 + (opensMenu ? 0 : 50000) + entry.order
 }
 
 function displayRow(items, itemOrder, checkedResults, disabledResults, entry, detail, score, section) {
@@ -389,8 +459,8 @@ function displayRow(items, itemOrder, checkedResults, disabledResults, entry, de
     provider: entry.provider || "",
     score: score || 0,
     section: section || "",
-    // Filled in by Menu.qml from the keybinding maps; declared here so every
-    // row owns the role.
+    // Keycap: filled in by Menu.qml from the shortcut index; declared here so
+    // every row owns the role.
     shortcut: ""
   }
 }
@@ -405,9 +475,11 @@ function displayRow(items, itemOrder, checkedResults, disabledResults, entry, de
 // memo never survives to the expression after it.
 var GUARD_READERS = [
   "omarchy-bar background",
+  "omarchy-bar get omarchy.power showPercentage",
   "omarchy-bar get omarchy.clock format",
   "omarchy-bar get omarchy.clock verticalFormat",
   "omarchy-bar position",
+  "omarchy-boot-backend",
   "omarchy-channel-current",
   "omarchy-default-agent",
   "omarchy-default-browser",
@@ -415,12 +487,15 @@ var GUARD_READERS = [
   "omarchy-default-terminal",
   "omarchy-default-dictation",
   "omarchy-dns",
-  "omarchy-dock autohide",
+  "omarchy-dock background",
   "omarchy-dock position",
-  "omarchy-font-cjk",
+  "omarchy-dock visibility",
   "omarchy-hyprland-corners",
   "omarchy-hyprland-window-transparency",
-  "omarchy-hyprland-workspace-layout-default"
+  "omarchy-hyprland-workspace-layout-default",
+  "omarchy-region",
+  "omarchy-shell notifications isDnd",
+  "omarchy-toggle-nightlight --status"
 ]
 
 // Package and command presence account for most of what the guards ask, and
@@ -630,6 +705,32 @@ function toggleDmenuSelection(selected, value) {
     : selected.filter(function(item) { return item !== value })
 }
 
+// Parses tab-separated records from `omarchy-menu-keybindings --records`:
+// "<display>\t<dispatcher>\t<arg>". Keeps any literal tabs inside <arg>.
+function parseKeybindingsRecords(raw) {
+  var lines = String(raw || "").split("\n")
+  var entries = []
+  var options = []
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i]
+    if (!line) continue
+    var firstTab = line.indexOf("\t")
+    if (firstTab < 0) {
+      entries.push({ label: line, dispatcher: "", arg: "" })
+      options.push(line)
+      continue
+    }
+    var label = line.slice(0, firstTab)
+    var rest = line.slice(firstTab + 1)
+    var secondTab = rest.indexOf("\t")
+    var dispatcher = secondTab < 0 ? rest : rest.slice(0, secondTab)
+    var arg = secondTab < 0 ? "" : rest.slice(secondTab + 1)
+    entries.push({ label: label, dispatcher: dispatcher, arg: arg })
+    options.push(label)
+  }
+  return { entries: entries, options: options }
+}
+
 // Returns a copy of items with label/title/description replaced from a
 // translation catalog ({id: {label, title, description}}), as shipped in
 // default/i18n/<code>/menu.json. The English label stays searchable by
@@ -658,6 +759,8 @@ function applyTranslations(items, catalog) {
         if (terms.indexOf(entry.label) < 0) terms.push(entry.label)
         next.searchTerms = terms
       }
+      // Keycap: the English label the binding descriptions are written in.
+      if (entry.label && !next.sourceLabel) next.sourceLabel = entry.label
       next.label = translated.label
     }
     if (translated.title) next.title = translated.title
@@ -667,7 +770,10 @@ function applyTranslations(items, catalog) {
   return out
 }
 
-// Keycap: the key a row's action is looked up under in byCmd. Mirrors
+// ---------------------------------------------------------------- Keycap
+// Everything below is Keycap's addition to the Omarchy menu.
+
+// The key a row's action is looked up under in byCmd. Mirrors
 // normalize_command in bin/keycap-resolve step for step (whitespace folded and
 // trimmed, then a leading `uwsm-app -- ` and `setsid ` dropped), so a binding
 // and a row that run the same command meet on the same string.
@@ -681,6 +787,85 @@ function normalizeCommand(command) {
   return cmd
 }
 
+// A combo from one of the resolver's maps, or "". Only the map's own string
+// values count: a plain lookup would also answer "constructor" or "__proto__"
+// from Object.prototype.
+function shortcutLookup(map, key) {
+  if (!map || typeof map !== "object") return ""
+  var name = String(key || "")
+  if (!name || !Object.prototype.hasOwnProperty.call(map, name)) return ""
+  var value = map[name]
+  return typeof value === "string" ? value : ""
+}
+
+// Subtrees whose rows name software or settings rather than run the bound
+// thing: Install > Browser installs one, it does not open it. A binding's
+// description never stands for a row in here.
+var BYNAME_EXCLUDED_ROOTS = ["install", "remove", "update", "setup.default"]
+
+function underByNameExcludedRoot(items, entry) {
+  var current = entry
+  var guard = 0
+  while (current && guard < 32) {
+    if (BYNAME_EXCLUDED_ROOTS.indexOf(current.id) >= 0) return true
+    if (!current.parent) return false
+    current = item(items, current.parent)
+    guard += 1
+  }
+  return false
+}
+
+// The label a binding description is compared with: the English one, since
+// descriptions are written in English whatever the menu's language.
+function shortcutNameKey(entry) {
+  return String((entry && (entry.sourceLabel || entry.label)) || "").toLowerCase()
+}
+
+// item id -> combo for every row a binding reaches, in the order of
+// precision: the desktop id of an app, the exact command of an action, the
+// route of a submenu, and last the binding's description, which only counts
+// for a label that occurs once in the whole menu, outside the excluded
+// subtrees. Pure, so the whole matching is testable outside QML.
+function shortcutIndex(items, itemOrder, shortcuts) {
+  var index = {}
+  var maps = (shortcuts && typeof shortcuts === "object") ? shortcuts : {}
+  var order = Array.isArray(itemOrder) ? itemOrder : []
+
+  var byRouteItem = {}
+  var byRoute = (maps.byRoute && typeof maps.byRoute === "object") ? maps.byRoute : {}
+  for (var route in byRoute) {
+    if (!Object.prototype.hasOwnProperty.call(byRoute, route)) continue
+    var combo = shortcutLookup(byRoute, route)
+    if (!combo) continue
+    var routed = resolveRoute(items, order, route)
+    if (routed && item(items, routed) && !Object.prototype.hasOwnProperty.call(byRouteItem, routed)) byRouteItem[routed] = combo
+  }
+
+  var labelCount = {}
+  for (var i = 0; i < order.length; i++) {
+    var counted = item(items, order[i])
+    if (!counted || counted.id === "root") continue
+    var key = shortcutNameKey(counted)
+    if (key) labelCount[key] = (Object.prototype.hasOwnProperty.call(labelCount, key) ? labelCount[key] : 0) + 1
+  }
+
+  for (var j = 0; j < order.length; j++) {
+    var entry = item(items, order[j])
+    if (!entry || entry.id === "root") continue
+    var hit = ""
+    if (entry.kind === "app") hit = shortcutLookup(maps.byApp, entry.appId)
+    if (!hit && entry.action) hit = shortcutLookup(maps.byCmd, normalizeCommand(entry.action))
+    if (!hit && Object.prototype.hasOwnProperty.call(byRouteItem, entry.id)) hit = byRouteItem[entry.id]
+    if (!hit) {
+      var nameKey = shortcutNameKey(entry)
+      if (nameKey && labelCount[nameKey] === 1 && !underByNameExcludedRoot(items, entry))
+        hit = shortcutLookup(maps.byName, nameKey)
+    }
+    if (hit) index[entry.id] = hit
+  }
+  return index
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     summonAction: summonAction,
@@ -690,6 +875,7 @@ if (typeof module !== "undefined") {
     normalizeAliases: normalizeAliases,
     normalizeItem: normalizeItem,
     parseMenuJsonc: parseMenuJsonc,
+    keepMenuRows: keepMenuRows,
     mergeMenuSources: mergeMenuSources,
     mergeAppRows: mergeAppRows,
     swapProviderRows: swapProviderRows,
@@ -702,10 +888,13 @@ if (typeof module !== "undefined") {
     isDescendantOf: isDescendantOf,
     childCount: childCount,
     isVisible: isVisible,
+    altVariant: altVariant,
+    altVariantIds: altVariantIds,
     isDisabled: isDisabled,
     labelFor: labelFor,
     searchableToken: searchableToken,
     leafIdFor: leafIdFor,
+    snapshotTitleParts: snapshotTitleParts,
     nameSearchText: nameSearchText,
     termInSearchWords: termInSearchWords,
     descriptionTextMatches: descriptionTextMatches,
@@ -714,8 +903,12 @@ if (typeof module !== "undefined") {
     dmenuValue: dmenuValue,
     dmenuSelections: dmenuSelections,
     toggleDmenuSelection: toggleDmenuSelection,
+    parseKeybindingsRecords: parseKeybindingsRecords,
     displayRow: displayRow,
     applyTranslations: applyTranslations,
-    normalizeCommand: normalizeCommand
+    normalizeCommand: normalizeCommand,
+    shortcutLookup: shortcutLookup,
+    shortcutNameKey: shortcutNameKey,
+    shortcutIndex: shortcutIndex
   }
 }

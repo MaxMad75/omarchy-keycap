@@ -31,6 +31,10 @@ CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy/keycap"
 SELF=$(realpath -- "${BASH_SOURCE[0]}" 2>/dev/null) || SELF="${BASH_SOURCE[0]}"
 CACHE_HELPER="${SELF%/*}/keycap-cache.py"
 KEYBINDINGS_SCRIPT="$(command -v omarchy-menu-keybindings 2>/dev/null || true)"
+# The roots the replayed config is loaded from, as Omarchy's paths.lua and
+# bootstrap.lua name them.
+OMARCHY_ROOT="${OMARCHY_PATH:-/usr/share/omarchy}"
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
 
 # Ceilings. Everything this script reads is local and ordinarily small; these
 # exist so that nothing local and unexpectedly large — a planted cache file, a
@@ -39,10 +43,14 @@ KEYBINDINGS_SCRIPT="$(command -v omarchy-menu-keybindings 2>/dev/null || true)"
 OVERALL_TIMEOUT=20     # seconds for the whole resolve
 STEP_TIMEOUT=8         # seconds for any single external step
 BROWSER_TIMEOUT=3      # seconds for xdg-settings, which normally takes ~0.5
+LAYOUT_TIMEOUT=2       # seconds for hyprctl and xkbcli, which take ~5 ms
 CACHE_MAX_BYTES=1048576
 OUTPUT_MAX_BYTES=524288
+SHIM_MAX_BYTES=2097152 # bytes of replayed bindings read, before the line cap
+FIELD_MAX_CHARS=4096   # characters kept of a desktop entry's Name or Exec
 MAX_BINDS=2000
 MAX_DESKTOP_FILES=5000
+MAX_CONFIG_FILES=5000
 MAX_CLAIMS=20000
 
 emit_empty() {
@@ -79,21 +87,67 @@ step() {
 }
 
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/keycap-resolve.XXXXXX") || emit_empty
+workdir=$(realpath -- "$workdir") || emit_empty
 trap 'rm -rf "$workdir"' EXIT
 
-# ---------------------------------------------------------------- bind records
+# ------------------------------------------------------------------ the shim
 
 # The shim lives in a `lua -E - <<'LUA' ... LUA` heredoc inside
-# build_lua_bind_cache. Any flags between `lua` and the heredoc are accepted,
-# so the extraction survives upstream adding or dropping one.
-awk '/^[[:space:]]*lua([[:space:]]+-[A-Za-z]*)*[[:space:]]*<<.LUA.$/{f=1;next} f&&/^LUA$/{exit} f' \
-  "$KEYBINDINGS_SCRIPT" >"$workdir/shim.lua" 2>/dev/null
-[[ -s $workdir/shim.lua ]] || emit_empty
+# build_lua_bind_cache; Omarchy 4.6 runs it as `timeout 10 lua -E - <<'LUA'`.
+# Anything before `lua` and any flags between it and the heredoc are accepted,
+# so the extraction survives upstream wrapping the call or changing its flags.
+awk '/(^|[[:space:]])lua([[:space:]]+-[A-Za-z]*)*[[:space:]]*<<.LUA.$/{f=1;next} f&&/^LUA$/{exit} f' \
+  "$KEYBINDINGS_SCRIPT" >"$workdir/shim.body" 2>/dev/null
+[[ -s $workdir/shim.body ]] || emit_empty
+
+# Two things are wrapped around the shim's print.
+#
+# It prints one row per binding with its fields joined by tabs and does not
+# escape them, so a newline inside a description or command would start a row
+# of its own, made of whatever text followed it. Folding newlines inside each
+# print keeps one print to one row.
+#
+# And every row is prefixed with where the binding came from: "user" when the
+# file whose loading made it (the innermost main chunk on the stack, not the
+# helper function it went through) lies under ~/.config/hypr/, else "omarchy".
+# Between bindings of equal rank the user's own wins: it was added on purpose.
+{
+  cat <<'LUA'
+local keycap_print = print
+local keycap_user_dir = (os.getenv("HOME") or "") .. "/.config/hypr/"
+local function keycap_origin()
+  for level = 3, 200 do
+    local info = debug.getinfo(level, "S")
+    if not info then break end
+    if info.what == "main" then
+      local source = info.source or ""
+      if source:sub(1, 1) == "@" and source:sub(2, #keycap_user_dir + 1) == keycap_user_dir then
+        return "user"
+      end
+      return "omarchy"
+    end
+  end
+  return "omarchy"
+end
+print = function(...)
+  local parts = { keycap_origin() }
+  for i = 1, select("#", ...) do parts[i + 1] = tostring((select(i, ...))) end
+  keycap_print((table.concat(parts, "\t"):gsub("[\r\n]", " ")))
+end
+LUA
+  cat -- "$workdir/shim.body"
+} >"$workdir/shim.lua"
 
 # -E as upstream: LUA_INIT and LUA_PATH from the environment stay out of a scan
-# that loads the user's config.
-step lua -E "$workdir/shim.lua" 2>/dev/null | head -n "$MAX_BINDS" >"$workdir/binds.tsv"
-[[ -s $workdir/binds.tsv ]] || emit_empty
+# that loads the user's config. The scan runs inside the private workdir,
+# because Lua's default package.path ends in ./?.lua: a require the config
+# paths cannot satisfy would otherwise load a file from wherever the shell
+# happened to be started. Bytes are capped before lines, so one enormous line
+# cannot reach bash whole.
+run_shim() {
+  (cd -- "$workdir" && step lua -E "$workdir/shim.lua") 2>/dev/null |
+    head -c "$SHIM_MAX_BYTES" | head -n "$MAX_BINDS"
+}
 
 # ------------------------------------------------------------ what is scanned
 
@@ -148,15 +202,62 @@ for dir in "$CONFIG_HOME" "${config_dirs[@]}" "$DATA_HOME/applications" "${data_
   done
 done
 
+# Every file the replayed config is made of or reads to decide its bindings:
+# the user's and Omarchy's Lua under hypr/ (nested regional bindings
+# included), the generated toggles, Omarchy's list of shell shortcuts (it
+# decides whether a binding is written as a global or an exec) and the
+# per-feature defaults such as the dictation key.
+CONFIG_FILES=()
+collect_config_files() {
+  local file
+  shopt -s nullglob globstar
+  for file in \
+    "$HOME/.config/hypr"/**/*.lua \
+    "$OMARCHY_ROOT/default/hypr"/**/*.lua \
+    "$STATE_HOME/omarchy/toggles/hypr"/*.lua \
+    "$HOME/.local/state/omarchy/toggles/hypr"/*.lua \
+    "$OMARCHY_ROOT/default/omarchy/shortcuts" \
+    "$CONFIG_HOME/omarchy/defaults"/*; do
+    [[ -f $file ]] && CONFIG_FILES+=("$file")
+    (( ${#CONFIG_FILES[@]} < MAX_CONFIG_FILES )) || break
+  done
+  shopt -u nullglob globstar
+}
+collect_config_files
+
+# ------------------------------------------------------------ keyboard layout
+
+# The leading layout and variant Hyprland resolves code: bindings against, the
+# way omarchy-menu-keybindings reads them. Only names XKB could know pass,
+# since they end up on xkbcli's command line.
+KB_LAYOUT=""
+KB_VARIANT=""
+read_keyboard_layout() {
+  local raw value option
+  command -v hyprctl >/dev/null 2>&1 || return 0
+  raw=$(step_for "$LAYOUT_TIMEOUT" hyprctl --batch \
+    "j/getoption input:kb_layout ; j/getoption input:kb_variant" 2>/dev/null | head -c 65536)
+  for option in kb_layout kb_variant; do
+    value=""
+    if [[ $raw =~ \"input:$option\"[^}]*\"str\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]]; then
+      value=${BASH_REMATCH[1]}
+    fi
+    value=${value%%,*}
+    [[ $value =~ ^[A-Za-z0-9_-]{0,64}$ ]] || value=""
+    if [[ $option == kb_layout ]]; then KB_LAYOUT=$value; else KB_VARIANT=$value; fi
+  done
+}
+read_keyboard_layout
+
 # ------------------------------------------------------------------- the cache
 
-# Resolving costs a second or two, and the launcher asks on every open. The
-# answer is a function of the replayed bindings, the desktop entries, the
-# default browser and the terminal list, so the key is built from exactly
-# those: the shim's own output (hyprctl only reports an opaque id for Lua
-# bindings, and a directory mtime misses an edit to a file inside it), the name,
-# mtime and size of every desktop file scanned, and the contents of the
-# mimeapps.list and xdg-terminals.list files.
+# Resolving costs a few hundred milliseconds, and the launcher asks on every
+# open. The key is built from everything the answer is a function of, without
+# running the shim: the resolver, its cache helper and the extracted shim
+# themselves (an update to any of them can change the answer), the name,
+# inode, mtime and size of every config file the replay loads, the keyboard
+# layout, every desktop file scanned, and the contents of the mimeapps.list
+# and xdg-terminals.list files. The config is replayed only on a miss.
 print_files() {
   local file
   for file in "$@"; do
@@ -169,12 +270,17 @@ print_files() {
 
 cache_signature() {
   {
-    printf 'v3\n'
-    printf -- '-- binds\n'
-    cat -- "$workdir/binds.tsv"
+    printf 'v4\n'
+    printf -- '-- code\n'
+    sha256sum -- "$SELF" "$CACHE_HELPER" "$workdir/shim.lua" 2>/dev/null | awk '{ print $1 }'
+    printf -- '-- config\n'
+    printf '%s\n' "$HOME" "$OMARCHY_ROOT" "$STATE_HOME"
+    (( ${#CONFIG_FILES[@]} )) && stat -c '%n %i %.9Y %s' -- "${CONFIG_FILES[@]}" 2>/dev/null
+    printf -- '-- layout\n'
+    printf '%s\n' "$KB_LAYOUT" "$KB_VARIANT"
     printf -- '-- apps\n'
     printf '%s\n' "${APP_DIRS[@]}"
-    (( ${#DESKTOP_FILES[@]} )) && stat -c '%n %Y %s' -- "${DESKTOP_FILES[@]}" 2>/dev/null
+    (( ${#DESKTOP_FILES[@]} )) && stat -c '%n %i %.9Y %s' -- "${DESKTOP_FILES[@]}" 2>/dev/null
     printf -- '-- browser\n'
     printf '%s\n' "${BROWSER:-}"
     print_files "${MIMEAPPS_LISTS[@]}"
@@ -185,8 +291,9 @@ cache_signature() {
 
 # Cache access goes through keycap-cache.py: O_NOFOLLOW|O_NONBLOCK on the read
 # with every check made against that descriptor, and a create-and-hold
-# descriptor plus atomic replace on the write. Bash can express neither, so it
-# does not try to; without python3 the cache is simply skipped.
+# descriptor plus atomic replace on the write, both inside a directory opened
+# and checked once. Bash can express none of that, so it does not try to;
+# without python3 the cache is simply skipped.
 cache_ready() {
   [[ -n $CACHE_HELPER && -r $CACHE_HELPER ]] || return 1
   command -v python3 >/dev/null 2>&1 || return 1
@@ -214,6 +321,11 @@ if [[ ${1:-} != "--no-cache" ]] && cache_ready; then
   fi
 fi
 
+# ---------------------------------------------------------------- bind records
+
+run_shim >"$workdir/binds.tsv"
+[[ -s $workdir/binds.tsv ]] || emit_empty
+
 # ------------------------------------------------------------- desktop entries
 
 # id<TAB>Name<TAB>Exec for every visible application. The first file seen for
@@ -223,7 +335,7 @@ collect_desktop_entries() {
   (( ${#DESKTOP_FILES[@]} )) || return 0
 
   # One pass over every file: a per-file awk costs seconds on a full XDG tree.
-  step awk '
+  step awk -v max="$FIELD_MAX_CHARS" '
     function flush() {
       if (id != "" && !dup && !skip && name != "") printf "%s\t%s\t%s\n", id, name, exec
     }
@@ -237,28 +349,29 @@ collect_desktop_entries() {
     !entry { next }
     /^NoDisplay[[:space:]]*=[[:space:]]*true/ { skip = 1; next }
     /^Hidden[[:space:]]*=[[:space:]]*true/ { skip = 1; next }
-    /^Name[[:space:]]*=/ { if (name == "") { sub(/^Name[[:space:]]*=[[:space:]]*/, ""); gsub(/\t/, " "); name = $0 } next }
-    /^Exec[[:space:]]*=/ { if (exec == "") { sub(/^Exec[[:space:]]*=[[:space:]]*/, ""); gsub(/\t/, " "); exec = $0 } next }
+    /^Name[[:space:]]*=/ { if (name == "") { sub(/^Name[[:space:]]*=[[:space:]]*/, ""); gsub(/\t/, " "); name = substr($0, 1, max) } next }
+    /^Exec[[:space:]]*=/ { if (exec == "") { sub(/^Exec[[:space:]]*=[[:space:]]*/, ""); gsub(/\t/, " "); exec = substr($0, 1, max) } next }
     END { flush() }
   ' "${DESKTOP_FILES[@]}"
 }
 
 collect_desktop_entries >"$workdir/apps.tsv" 2>/dev/null || : >"$workdir/apps.tsv"
 
+# The lookups take their needle from the environment: `awk -v` would read
+# backslash escapes in it, so a needle with a backslash would never match.
+
 # First desktop id whose Exec contains $1 verbatim.
 app_by_exec_fragment() {
-  local fragment="$1"
-  [[ -n $fragment ]] || return 1
-  awk -F'\t' -v needle="$fragment" 'index($3, needle) { print $1; exit }' "$workdir/apps.tsv"
+  [[ -n $1 ]] || return 1
+  KEYCAP_NEEDLE="$1" awk -F'\t' 'index($3, ENVIRON["KEYCAP_NEEDLE"]) { print $1; exit }' "$workdir/apps.tsv"
 }
 
 # First desktop id whose Exec starts with the binary $1.
 app_by_binary() {
-  local binary="$1"
-  [[ -n $binary ]] || return 1
-  awk -F'\t' -v bin="$binary" '
+  [[ -n $1 ]] || return 1
+  KEYCAP_NEEDLE="$1" awk -F'\t' '
     { split($3, parts, " "); cmd = parts[1]; sub(/^.*\//, "", cmd) }
-    cmd == bin { print $1; exit }
+    cmd == ENVIRON["KEYCAP_NEEDLE"] { print $1; exit }
   ' "$workdir/apps.tsv"
 }
 
@@ -266,10 +379,10 @@ app_by_binary() {
 app_by_slug() {
   local slug="${1,,}"
   [[ -n $slug ]] || return 1
-  awk -F'\t' -v slug="$slug" '
+  KEYCAP_NEEDLE="$slug" awk -F'\t' '
     { id = tolower($1); name = tolower($2)
       gsub(/[^a-z0-9]/, "", id); gsub(/[^a-z0-9]/, "", name) }
-    id == slug || name == slug { print $1; exit }
+    id == ENVIRON["KEYCAP_NEEDLE"] || name == ENVIRON["KEYCAP_NEEDLE"] { print $1; exit }
   ' "$workdir/apps.tsv"
 }
 
@@ -279,7 +392,7 @@ declare -A RESOLVED=()
 default_browser_app() {
   local desktop
   if [[ -z ${RESOLVED[browser]+set} ]]; then
-    desktop=$(step_for "$BROWSER_TIMEOUT" xdg-settings get default-web-browser 2>/dev/null)
+    desktop=$(step_for "$BROWSER_TIMEOUT" xdg-settings get default-web-browser 2>/dev/null | head -c 4096)
     RESOLVED[browser]="${desktop%.desktop}"
   fi
   [[ -n ${RESOLVED[browser]} ]] || return 1
@@ -305,7 +418,7 @@ resolve_terminal_app() {
       [[ -n $line && $line != \#* ]] || continue
       printf '%s\n' "${line%.desktop}"
       return 0
-    done <"$list"
+    done < <(head -c 65536 -- "$list" 2>/dev/null)
   done
   for candidate in foot alacritty kitty com.mitchellh.ghostty ghostty; do
     if app_by_slug "$candidate" >/dev/null 2>&1; then
@@ -316,11 +429,21 @@ resolve_terminal_app() {
   return 1
 }
 
+# Omarchy 4.6 launches its file manager, folio, through omarchy-launch-files;
+# older installs used Nautilus. Whichever is installed carries the hint.
+file_manager_app() {
+  local app_id
+  app_id=$(app_by_binary folio) && [[ -n $app_id ]] && { printf '%s\n' "$app_id"; return 0; }
+  app_by_binary nautilus
+}
+
 # --------------------------------------------------------------- key rendering
 
 # Hyprland modmask bits. MOD2..MOD5 carry no label anyone would recognize.
 # These write into globals rather than echoing: a $(...) per binding is a fork
-# per binding, and there are a couple of hundred of them.
+# per binding, and there are a couple of hundred of them. The mask has been
+# checked to be a plain number before it gets here; bash evaluates arithmetic
+# operands as expressions, so anything else must never reach (( )).
 render_modifiers() {
   local mask="$1"
   MODS_OUT=""
@@ -330,24 +453,102 @@ render_modifiers() {
   (( mask & 1 ))  && MODS_OUT+="Shift+"
 }
 
+# Keycodes on a US layout, the same keys omarchy-menu-keybindings names. They
+# are the fallback when the active layout cannot be read. Anything else
+# (code:201, the Copilot key, only duplicates Super+Space) is left out.
+declare -A US_KEYCODES=(
+  [10]="1" [11]="2" [12]="3" [13]="4" [14]="5" [15]="6" [16]="7" [17]="8"
+  [18]="9" [19]="0" [20]="-" [21]="=" [34]="[" [35]="]" [47]=";" [48]="'"
+  [49]="~" [51]="\\" [59]="," [60]="." [61]="/"
+)
+
+# The same keys, named by what the leading layout prints on them, read from
+# the keymap xkbcli compiles for it, as omarchy-menu-keybindings does: on a
+# German layout code:61 is -, not /. A key whose symbol has no recognizable
+# label gets no hint rather than the US one, which would name another key.
+declare -A LAYOUT_KEYCODES=()
+LAYOUT_KNOWN=0
+read_layout_keycodes() {
+  local code label
+  command -v xkbcli >/dev/null 2>&1 || return 0
+  local -a args=(compile-keymap)
+  [[ -n $KB_LAYOUT ]] && args+=(--layout "$KB_LAYOUT")
+  [[ -n $KB_LAYOUT && -n $KB_VARIANT ]] && args+=(--variant "$KB_VARIANT")
+  while IFS=$'\t' read -r code label; do
+    [[ $code =~ ^[0-9]{1,3}$ && -n ${US_KEYCODES[$code]+set} ]] || continue
+    LAYOUT_KEYCODES[$code]="$label"
+    LAYOUT_KNOWN=1
+  done < <(
+    step_for "$LAYOUT_TIMEOUT" xkbcli "${args[@]}" </dev/null 2>/dev/null | head -c 4194304 | awk '
+      BEGIN {
+        n = split("minus=- equal== bracketleft=[ bracketright=] semicolon=; apostrophe='"'"' " \
+          "grave=~ dead_grave=~ backslash=\\ comma=, period=. slash=/ numbersign=# " \
+          "less=< greater=> plus=+ asterisk=* ssharp=ß dead_acute=´ dead_circumflex=^ " \
+          "asciicircum=^ asciitilde=~ dead_tilde=~ udiaeresis=Ü odiaeresis=Ö adiaeresis=Ä " \
+          "egrave=È eacute=É agrave=À ugrave=Ù igrave=Ì oacute=Ó ccedilla=Ç ntilde=Ñ " \
+          "section=§ twosuperior=² masculine=º onehalf=½ bar=| parenleft=( parenright=) " \
+          "exclamdown=¡ guillemotleft=« exclam=! dollar=$ quotedbl=\" underscore=_ " \
+          "colon=: question=? dead_diaeresis=¨ mu=µ at=@ percent=% ampersand=&", pairs, " ")
+        for (i = 1; i <= n; i++) {
+          sep = index(pairs[i], "=")
+          printed[substr(pairs[i], 1, sep - 1)] = substr(pairs[i], sep + 1)
+        }
+      }
+      /xkb_keycodes/ { section = "codes"; next }
+      /xkb_types|xkb_compat/ { section = ""; next }
+      /xkb_symbols/ { section = "syms"; next }
+      section == "codes" && /^[[:space:]]*<[A-Za-z0-9_]+>[[:space:]]*=[[:space:]]*[0-9]+[[:space:]]*;/ {
+        line = $0; sub(/^[[:space:]]*</, "", line)
+        name = line; sub(/>.*/, "", name)
+        sub(/^[^=]*=[[:space:]]*/, "", line); sub(/[[:space:]]*;.*/, "", line)
+        code[name] = line
+        next
+      }
+      section == "syms" && /key[[:space:]]*<[A-Za-z0-9_]+>/ {
+        name = $0; sub(/^.*key[[:space:]]*</, "", name); sub(/>.*/, "", name)
+        open_key = name
+      }
+      # The first level of a key: `key <AE01> { [ 1, exclam ] };` on one
+      # line, or `symbols[1]= [ ssharp, ... ]` on a line of its own when
+      # xkbcli spells out the key type (the German ß is written that way).
+      # An actions[] list is not a symbol and is skipped.
+      section == "syms" && open_key != "" && (/symbols\[/ || /\{[[:space:]]*\[/) {
+        sym = $0
+        sub(/^.*symbols\[[^]]*\][[:space:]]*=/, "", sym)
+        sub(/^[^[]*\[[[:space:]]*/, "", sym); sub(/[[:space:],\]].*/, "", sym)
+        if (sym != "") symbol[open_key] = sym
+        open_key = ""
+      }
+      END {
+        for (name in symbol) {
+          if (!(name in code)) continue
+          sym = symbol[name]; label = ""
+          if (sym ~ /^[0-9]$/) label = sym
+          else if (sym ~ /^[A-Za-z]$/) label = toupper(sym)
+          else if (sym in printed) label = printed[sym]
+          printf "%s\t%s\n", code[name], label
+        }
+      }
+    '
+  )
+}
+
 # Names Hyprland reports that would read as shouting in a launcher row.
 render_key() {
-  local key="$1"
+  local key="$1" code
 
   case "$key" in
     "" | mouse:* | XF86*) return 1 ;;
     code:*)
-      # Keycodes on a US layout, the same keys omarchy-menu-keybindings names.
-      # Anything else (code:201, the Copilot key, only duplicates Super+Space)
-      # is left out.
-      case "${key#code:}" in
-        10) key="1" ;; 11) key="2" ;; 12) key="3" ;; 13) key="4" ;; 14) key="5" ;;
-        15) key="6" ;; 16) key="7" ;; 17) key="8" ;; 18) key="9" ;; 19) key="0" ;;
-        20) key="-" ;; 21) key="=" ;; 34) key="[" ;; 35) key="]" ;; 47) key=";" ;;
-        48) key="'" ;; 49) key="~" ;; 51) key="\\" ;;
-        59) key="," ;; 60) key="." ;; 61) key="/" ;;
-        *) return 1 ;;
-      esac
+      code="${key#code:}"
+      [[ $code =~ ^[0-9]{1,3}$ && -n ${US_KEYCODES[$code]+set} ]] || return 1
+      if (( LAYOUT_KNOWN )); then
+        [[ -n ${LAYOUT_KEYCODES[$code]:-} ]] || return 1
+        KEY_OUT="${LAYOUT_KEYCODES[$code]}"
+      else
+        KEY_OUT="${US_KEYCODES[$code]}"
+      fi
+      return 0
       ;;
   esac
 
@@ -376,7 +577,7 @@ render_key() {
     BACKSLASH) key="\\" ;;
     MOUSE_DOWN) key="Scroll↓" ;;
     MOUSE_UP) key="Scroll↑" ;;
-    ALT_R) key="AltGr" ;;
+    ALT_R | ISO_LEVEL3_SHIFT) key="AltGr" ;;
     ALT_L) key="Alt" ;;
     *) [[ ${#key} == 1 ]] && key="${key^^}" ;;
   esac
@@ -393,15 +594,25 @@ modifier_count() {
   done
 }
 
+# Only a layout that code: bindings actually use is worth an xkbcli run.
+grep -q 'code:' "$workdir/binds.tsv" 2>/dev/null && read_layout_keycodes
+
 # ------------------------------------------------------------------- targeting
 
 : >"$workdir/claims.tsv"
 
-# scope, key, combo, rank — lowest rank per (scope,key) is kept.
+# scope, key, combo, rank, origin, row — lowest rank per (scope,key) is kept.
+# Between equal ranks a binding from the user's own config beats an Omarchy
+# default (the user added it on purpose: F9 push-to-talk next to AltGr), and
+# after that the binding defined first wins: a target Omarchy binds twice
+# lists its primary key first (Super+Ctrl+Space before Super+Ctrl+W for the
+# background switcher).
+BIND_ROW=0
+BIND_ORIGIN=1
 claim() {
   local scope="$1" key="$2" combo="$3" rank="$4"
   [[ -n $key ]] || return 0
-  printf '%s\t%s\t%s\t%s\n' "$scope" "$key" "$combo" "$rank" >>"$workdir/claims.tsv"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$scope" "$key" "$combo" "$rank" "$BIND_ORIGIN" "$BIND_ROW" >>"$workdir/claims.tsv"
 }
 
 # Strips the wrappers Omarchy puts in front of the command that matters.
@@ -424,19 +635,30 @@ normalize_command() {
 
 # A submenu binding on current Omarchy: hl.dsp.global("omarchy:menu.<route>").
 ROUTE_GLOBAL_RE=$'^hl\\.dsp\\.global\\(["\']omarchy:menu\\.([A-Za-z0-9._-]+)["\']\\)$'
-# The same binding as an older or hand-written exec: omarchy-menu toggle <route>.
-ROUTE_EXEC_RE='^omarchy-menu[[:space:]]+toggle([[:space:]]+([^[:space:]]+))?$'
+# A shell panel: hl.dsp.global("omarchy:panel.<id>"). The menu opens the same
+# panel with `omarchy-shell shell summon <id>`, so that is the byCmd key.
+PANEL_GLOBAL_RE=$'^hl\\.dsp\\.global\\(["\']omarchy:panel\\.([A-Za-z0-9._-]+)["\']\\)$'
+# The same two as the exec Omarchy writes when the shell registers no global
+# shortcut for them, or as an older or hand-written binding. The argument may
+# be single-quoted (Omarchy's shell_quote).
+ROUTE_EXEC_RE=$'^omarchy-menu[[:space:]]+toggle([[:space:]]+\'?([A-Za-z0-9._-]+)\'?)?$'
+PANEL_EXEC_RE=$'^omarchy-shell[[:space:]]+shell[[:space:]]+toggle[[:space:]]+\'?([A-Za-z0-9._-]+)\'?$'
 
-
-# The shim separates fields with tabs. Tab is whitespace to `read`, which folds
-# a run of them into one and would shift every field after an empty one, so
-# they are swapped for \x1f first, which `read` splits on one at a time.
-while IFS=$'\x1f' read -r modmask description key kind arg; do
+# The shim separates fields with tabs, after the origin the wrapper above puts
+# first. Tab is whitespace to `read`, which folds a run of them into one and
+# would shift every field after an empty one, so they are swapped for \x1f
+# first, which `read` splits on one at a time.
+while IFS=$'\x1f' read -r origin modmask description key kind arg; do
   [[ -n ${description:-} ]] || continue
+  # A real row starts with the shim's numeric modmask. Anything else is not a
+  # binding (text the config printed itself) and must not reach arithmetic.
+  [[ ${modmask:-} =~ ^[0-9]{1,4}$ ]] || continue
+  (( BIND_ROW++ ))
+  if [[ ${origin:-} == user ]]; then BIND_ORIGIN=0; else BIND_ORIGIN=1; fi
 
   render_key "${key:-}" || continue
-  render_modifiers "${modmask:-0}"
-  modifier_count "${modmask:-0}"
+  render_modifiers "$modmask"
+  modifier_count "$modmask"
   combo="$MODS_OUT$KEY_OUT"
   rank="$RANK_OUT"
 
@@ -448,7 +670,11 @@ while IFS=$'\x1f' read -r modmask description key kind arg; do
   [[ -n ${arg:-} ]] || continue
 
   if [[ ${kind:-} == "lua" ]]; then
-    [[ $arg =~ $ROUTE_GLOBAL_RE ]] && claim "byRoute" "${BASH_REMATCH[1]}" "$combo" "$rank"
+    if [[ $arg =~ $ROUTE_GLOBAL_RE ]]; then
+      claim "byRoute" "${BASH_REMATCH[1]}" "$combo" "$rank"
+    elif [[ $arg =~ $PANEL_GLOBAL_RE ]]; then
+      claim "byCmd" "omarchy-shell shell summon ${BASH_REMATCH[1]}" "$combo" "$rank"
+    fi
     continue
   fi
 
@@ -461,6 +687,11 @@ while IFS=$'\x1f' read -r modmask description key kind arg; do
   if [[ $command_line =~ $ROUTE_EXEC_RE ]]; then
     route="${BASH_REMATCH[2]:-root}"
     claim "byRoute" "$route" "$combo" "$rank"
+    continue
+  fi
+
+  if [[ $command_line =~ $PANEL_EXEC_RE ]]; then
+    claim "byCmd" "omarchy-shell shell summon ${BASH_REMATCH[1]}" "$combo" "$rank"
     continue
   fi
 
@@ -500,7 +731,7 @@ while IFS=$'\x1f' read -r modmask description key kind arg; do
     case "$slug" in
       browser) app_id=$(default_browser_app) ;;
       terminal) app_id=$(default_terminal_app) ;;
-      nautilus | nautilus-cwd) app_id=$(app_by_binary nautilus) ;;
+      files | files-cwd | nautilus | nautilus-cwd) app_id=$(file_manager_app) ;;
       webapp | or-focus-webapp | tui | or-focus-tui | or-focus | editor) app_id="" ;;
       *) app_id=$(app_by_slug "$slug") ;;
     esac
@@ -511,7 +742,7 @@ done < <(tr '\t' '\037' <"$workdir/binds.tsv")
 # --------------------------------------------------------------------- packing
 
 head -n "$MAX_CLAIMS" "$workdir/claims.tsv" |
-  sort -t$'\t' -k1,1 -k2,2 -k4,4n |
+  sort -t$'\t' -k1,1 -k2,2 -k4,4n -k5,5n -k6,6n |
   awk -F'\t' '!seen[$1 "\t" $2]++' |
   jq -R -s '
     split("\n")
@@ -529,8 +760,11 @@ out_size=$(stat -c '%s' -- "$workdir/out.json" 2>/dev/null || echo 0)
 (( out_size > 0 && out_size <= OUTPUT_MAX_BYTES )) || emit_empty
 
 if [[ -n $cache_file ]]; then
-  # Stale keys pile up otherwise: every rebind writes a new signature.
-  command find "$CACHE_DIR" -maxdepth 1 -type f -name '*.json' -delete 2>/dev/null
+  # Stale keys pile up otherwise: every rebind writes a new signature. A
+  # temporary a killed write left behind goes too, once it is old enough not
+  # to belong to a write still in progress.
+  command find "$CACHE_DIR" -maxdepth 1 -type f \
+    \( -name '*.json' -o \( -name '.keycap.*' -mmin +1 \) \) -delete 2>/dev/null
   write_cache "$workdir/out.json" "$cache_file" || true
 fi
 

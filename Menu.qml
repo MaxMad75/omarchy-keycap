@@ -1,4 +1,5 @@
 import Quickshell
+import Quickshell.Hyprland
 import Quickshell.Io
 import Quickshell.Wayland
 import QtQuick
@@ -24,8 +25,13 @@ Item {
     try { payload = JSON.parse(payloadJson || "{}") } catch (e) { payload = ({}) }
 
     if (payload.fontFamily) root.fontFamily = payload.fontFamily
+    // A shell that started mid-update may never have read the shipped menu
+    // whole; reading it again here keeps the menu from opening empty.
+    if (root.defaultMenuItems.length === 0) defaultMenuFile.reload()
 
-    if (payload.mode === "select" || payload.mode === "input") {
+    if (payload.mode === "keybindings") {
+      root.openKeybindings()
+    } else if (payload.mode === "select" || payload.mode === "input") {
       root.openDmenu(payload)
     } else {
       root.loadShortcuts()
@@ -40,16 +46,17 @@ Item {
   function refresh() {
     defaultMenuFile.reload()
     userMenuFile.reload()
-    root.loadShortcuts()
     languageFile.reload()
     menuCatalogFile.reload()
+    root.refreshKeybindings()
+    root.loadShortcuts()
     return "ok"
   }
 
   function ping() { return "ok" }
 
-  // Resolve the bindings as soon as the plugin directory is known, so the
-  // first open already has them. The host stamps the manifest in after the
+  // Keycap: resolve the bindings as soon as the plugin directory is known, so
+  // the first open already has them. The host stamps the manifest in after the
   // component completes, so Component.onCompleted would still see "" here.
   onPluginDirChanged: if (root.pluginDir.length > 0) root.loadShortcuts()
 
@@ -76,9 +83,15 @@ Item {
   property bool userMenuSettled: false
   property bool opened: false
   property string mode: "menu"
-  readonly property bool dmenuActive: mode === "select" || mode === "input"
+  readonly property bool dmenuActive: mode === "select" || mode === "input" || mode === "keybindings"
   property string dmenuPrompt: ""
   property var dmenuOptions: []
+  property string keybindingsRaw: ""
+  property var keybindingsEntries: []
+  property var keybindingsOptions: []
+  property bool keybindingsLoaded: false
+  property bool keybindingsRefreshPending: false
+  property var displayRows: []
   property bool dmenuMultiple: false
   property var dmenuSelected: []
   // What the last confirmed change applied; a failed change returns the checks here.
@@ -97,6 +110,8 @@ Item {
   onFilterTextChanged: if (filterInput.text !== filterText) filterInput.text = filterText
   property int selectedIndex: 0
   property bool cursorActive: false
+  // Rows with a `alt:` stand-in show and run it while this holds.
+  property bool altHeld: false
   property int requestSerial: 0
   property int applySerial: 0
   property var items: ({})
@@ -106,21 +121,26 @@ Item {
   property var providerQueue: []
   property int providerRevision: 0
 
-  // Keybinding hints. omarchy-menu-shortcuts resolves every Hyprland binding
-  // to the thing it opens and answers with four maps: byApp keyed on desktop
-  // id, byCmd on the exact command a row runs, byRoute on the submenu a
-  // binding opens, byName on the binding's own description. A row is looked up
-  // in that order, so the precise answer always beats the name match.
+  // Keycap: keybinding hints. bin/keycap-resolve resolves every Hyprland
+  // binding to the thing it opens and answers with four maps: byApp keyed on
+  // desktop id, byCmd on the exact command a row runs, byRoute on the submenu
+  // a binding opens, byName on the binding's own description.
+  // MenuModel.shortcutIndex turns them into item id -> combo.
   // The manifest arrives with __sourceDir stamped in by the plugin registry,
   // which is how the bundled resolver is found without touching PATH.
   readonly property string pluginDir: (root.manifest && root.manifest.__sourceDir)
     ? String(root.manifest.__sourceDir) : ""
   property var shortcuts: ({})
+  // The resolver's last accepted answer, verbatim: an identical answer (the
+  // usual case, from its cache) changes nothing on screen.
+  property string shortcutsRaw: ""
   property int shortcutsSerial: 0
   property var shortcutByItem: ({})
   property string shortcutIndexStamp: ""
-  // Bumped on every reassignment of items, so the route index is rebuilt when
-  // the menu changes, not only when it changes length.
+  // A refresh asked for while a resolve runs; started again when it ends.
+  property bool shortcutsPending: false
+  // Bumped on every reassignment of items, so the index is rebuilt when the
+  // menu changes, not only when it changes length.
   property int itemsSerial: 0
   onItemsChanged: root.itemsSerial += 1
 
@@ -157,8 +177,10 @@ Item {
   property int dividerHeight: Style.space(17)
   property bool searchDivider: false
   property int layoutSerial: 0
-  property int cardWidth: Math.min(root.dmenuActive ? Style.space(root.dmenuWidth) : ((root.activeMenu === "trigger.capture.screenrecord" || root.activeMenu === "style.font" || root.activeMenu === "style.font.cjk") ? Style.space(520) : Style.space(300)), panel.width - Style.gapsOut * 2)
-  property int visibleRowsHeight: root.dmenuActive ? dmenuRowListHeight(layoutSerial, displayModel.count, filterText) : rowListHeight(layoutSerial, displayModel.count, filterText, searchDivider)
+  // Menus whose rows carry long labels get the wide card.
+  readonly property var wideMenus: ({ "trigger.capture.screenrecord": true, "appearance.font": true, "update.kernel": true })
+  property int cardWidth: Math.min(root.dmenuActive ? Style.space(root.dmenuWidth) : (root.wideMenus[root.activeMenu] === true ? Style.space(520) : Style.space(300)), panel.width - Style.gapsOut * 2)
+  property int visibleRowsHeight: root.dmenuActive ? dmenuRowListHeight(layoutSerial, filterText) : rowListHeight(layoutSerial, filterText, searchDivider)
   property int cardHeight: root.dmenuActive
     ? Math.min(contentMargin * 2 + headerHeight + (mode === "input" ? 0 : contentSpacing + visibleRowsHeight), panel.height - Style.gapsOut * 2)
     : Math.min(contentMargin * 2 + headerHeight + contentSpacing + visibleRowsHeight, panel.height - Style.gapsOut * 2)
@@ -188,15 +210,28 @@ Item {
     if (!command) return
 
     var summon = MenuModel.summonAction(command)
-    if (summon && root.shell && root.shell.summon(summon.id, summon.payload)) return
+    if (summon) {
+      if (summon.id === "omarchy.menu") {
+        root.open(summon.payload)
+        return
+      }
+      if (root.shell && root.shell.summon(summon.id, summon.payload)) return
+    }
 
     Util.execDetached(command)
   }
 
-  // Menu rows only surface their detail while a search is narrowing them;
-  // dmenu rows carry caller-supplied subtext that must always be visible.
-  function rowHeightForDetail(detail) {
-    return (root.filterText || root.dmenuActive) && detail ? root.detailRowHeight : root.baseRowHeight
+  function isSnapshotRow(itemId) {
+    var entry = root.item(itemId)
+    return !!(entry && entry.snapshotTitle)
+  }
+
+  function showsDetail(itemId, detail) {
+    return !!detail && (root.filterText || root.dmenuActive || root.isSnapshotRow(itemId))
+  }
+
+  function rowHeightForDetail(itemId, detail) {
+    return root.showsDetail(itemId, detail) ? root.detailRowHeight : root.baseRowHeight
   }
 
   // Height the card can devote to rows before running off the screen — or
@@ -230,18 +265,19 @@ Item {
     return totals[full - 1] + root.rowSpacing + peek
   }
 
-  function rowListHeight(_serial, _count, _filter, _divider) {
-    if (displayModel.count === 0) return root.baseRowHeight
+  function rowListHeight(_serial, _filter, _divider) {
+    var rows = root.displayRows
+    if (rows.length === 0) return root.baseRowHeight
 
     var totals = []
     var total = 0
     var previousSection = ""
 
-    for (var i = 0; i < displayModel.count; i++) {
-      var row = displayModel.get(i)
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i]
       if (i > 0) total += root.rowSpacing
       if (row.section === "drilldown" && previousSection !== "drilldown") total += root.dividerHeight
-      total += root.rowHeightForDetail(row.detail)
+      total += root.rowHeightForDetail(row.itemId, row.detail)
       previousSection = row.section
       totals.push(total)
     }
@@ -249,18 +285,19 @@ Item {
     return foldedListHeight(totals, availableRowsHeight())
   }
 
-  function dmenuRowListHeight(_serial, _count, _filter) {
+  function dmenuRowListHeight(_serial, _filter) {
     if (root.mode === "input") return 0
-    if (displayModel.count === 0) return root.baseRowHeight
+    var rows = root.displayRows
+    if (rows.length === 0) return root.baseRowHeight
 
     var available = availableRowsHeight()
     if (root.dmenuMaxHeight > 0) available = Math.min(available, Style.space(root.dmenuMaxHeight))
 
     var totals = []
     var total = 0
-    for (var i = 0; i < displayModel.count; i++) {
+    for (var i = 0; i < rows.length; i++) {
       if (i > 0) total += root.rowSpacing
-      total += root.rowHeightForDetail(displayModel.get(i).detail)
+      total += root.rowHeightForDetail(rows[i].itemId, rows[i].detail)
       totals.push(total)
     }
 
@@ -307,6 +344,8 @@ Item {
     if (root.language === code) return
     root.language = code
     menuCatalogFile.reload()
+    keybindingsPreloadTimer.stop()
+    keybindingsRefreshTimer.restart()
   }
 
   // Merge defaults + user extension. Later entries override earlier ones
@@ -361,6 +400,23 @@ Item {
         return value
       },
       actionFor: function(value) { return "omarchy-powerprofiles-set autodetect " + Util.shellQuote(value) }
+    },
+    // Kernel names are package names, the same in every language.
+    "kernels": {
+      script: "current=$(omarchy-kernel get 2>/dev/null); omarchy-kernel list 2>/dev/null | while read -r k; do [[ -z $k ]] && continue; printf '%s\\t%s\\t%s\\n' \"$k\" \"$k\" \"$current\"; done",
+      icon: "\uf17c",
+      volatile: true,
+      actionFor: function(value) { return "omarchy-kernel set " + Util.shellQuote(value) }
+    },
+    // systemd-boot's snapshot entries, newest first, as omarchy-boot-sync
+    // published them. Picking one boots it once; it can be restored from there.
+    // On Limine, omarchy-snapshot list asks sudo for snapper's table, which a
+    // menu has no terminal for.
+    "snapshots": {
+      script: "[[ $(omarchy-boot-backend) == systemd-boot ]] || exit 0; omarchy-snapshot list 2>/dev/null | while IFS=$'\\t' read -r n title; do [[ -z $n ]] && continue; printf '%s\\t%s\\t\\n' \"$title\" \"$n\"; done",
+      icon: "\udb80\udc6f",
+      volatile: true,
+      actionFor: function(value) { return "omarchy-launch-floating-terminal-with-presentation omarchy-snapshot boot " + Util.shellQuote(value) }
     },
     // Rows carry a fourth field (the English name) so searching "danish"
     // finds the row labeled with its native name; mergeProviderRows turns
@@ -453,7 +509,8 @@ Item {
       if (!line) continue
       var parts = line.split("\t")
       var rawLabel = parts[0] || ""
-      var label = spec.labelFor ? spec.labelFor(rawLabel) : rawLabel
+      var titleParts = providerKey === "snapshots" ? MenuModel.snapshotTitleParts(rawLabel) : [rawLabel, ""]
+      var label = spec.labelFor ? spec.labelFor(titleParts[0]) : titleParts[0]
       var value = parts[1] || parts[0] || ""
       var current = parts[2] || ""
       if (!label) continue
@@ -472,7 +529,8 @@ Item {
         label: label,
         title: "",
         target: "",
-        description: "",
+        description: titleParts[1],
+        snapshotTitle: providerKey === "snapshots" ? rawLabel : "",
         action: spec.actionFor(value),
         provider: "",
         aliases: [],
@@ -536,6 +594,8 @@ Item {
       var entry = root.item(root.itemOrder[i])
       if (!entry || !entry.provider || root.providersLoaded[entry.id]) continue
       if (active !== "root" && entry.id !== active && !root.isDescendantOf(entry.id, active)) continue
+      // A submenu its guard hides has no rows to search.
+      if (!root.isVisible(entry)) continue
 
       root.loadProviderForMenu(entry.id)
     }
@@ -651,12 +711,14 @@ Item {
     root.searchDivider = false
 
     if (root.mode === "input") {
+      root.displayRows = []
       layoutSerial += 1
       return
     }
 
+    var rows = []
     if (root.dmenuMultiple && root.dmenuOnChange.length === 0) {
-      displayModel.append({
+      rows.push({
         itemId: "dmenu.apply", disabled: false, kind: "dmenu", icon: "", iconFont: "",
         appIcon: "", appId: "", label: Commons.I18n.t("common.apply"), target: "",
         detail: Commons.I18n.tn("menu.selectedCount", root.dmenuSelected.length).arg(Commons.I18n.formatNumber(root.dmenuSelected.length)), path: "", childCount: 0,
@@ -675,7 +737,7 @@ Item {
       var detail = parts.join("\t")
       if (query && label.toLowerCase().indexOf(query) < 0
           && detail.toLowerCase().indexOf(query) < 0) continue
-      displayModel.append({
+      rows.push({
         itemId: "dmenu." + i,
         disabled: false,
         kind: "dmenu",
@@ -696,6 +758,8 @@ Item {
       })
     }
 
+    root.displayRows = rows
+    if (rows.length > 0) displayModel.append(rows)
     layoutSerial += 1
 
     if (displayModel.count === 0) selectedIndex = 0
@@ -705,51 +769,6 @@ Item {
     Qt.callLater(function() {
       if (displayModel.count > 0) root.revealCursor()
     })
-  }
-
-  // Routes resolve through the whole item list, so the answer is cached and
-  // only recomputed when the bindings or the item set actually move.
-  function ensureShortcutIndex() {
-    var stamp = root.shortcutsSerial + ":" + root.itemsSerial
-    if (stamp === root.shortcutIndexStamp) return
-    root.shortcutIndexStamp = stamp
-
-    var index = ({})
-    var byRoute = (root.shortcuts && root.shortcuts.byRoute) || ({})
-    for (var route in byRoute) {
-      var id = MenuModel.resolveRoute(root.items, root.itemOrder, route)
-      if (id && !index[id]) index[id] = byRoute[route]
-    }
-    root.shortcutByItem = index
-  }
-
-  function shortcutFor(entry) {
-    if (!entry || !root.shortcuts) return ""
-
-    if (entry.kind === "app") {
-      var byApp = root.shortcuts.byApp || ({})
-      var appHit = byApp[String(entry.appId || "")]
-      if (appHit) return appHit
-    }
-
-    if (entry.action) {
-      var byCmd = root.shortcuts.byCmd || ({})
-      var cmdHit = byCmd[MenuModel.normalizeCommand(entry.action)]
-      if (cmdHit) return cmdHit
-    }
-
-    var routeHit = root.shortcutByItem[entry.id]
-    if (routeHit) return routeHit
-
-    var byName = root.shortcuts.byName || ({})
-    return byName[String(entry.label || "").toLowerCase()] || ""
-  }
-
-  function loadShortcuts() {
-    if (shortcutProc.running || root.pluginDir.length === 0) return
-    shortcutProc.overflowed = false
-    shortcutProc.collected = ""
-    shortcutProc.running = true
   }
 
   function updateDmenuChecks() {
@@ -791,9 +810,8 @@ Item {
         if (!root.isDescendantOf(entry.id, active)) continue
         if (!root.matchesQuery(entry, query)) continue
 
-        var detail = root.parentPathFor(entry.id)
+        var detail = root.isSnapshotRow(entry.id) && entry.description ? entry.description : root.parentPathFor(entry.id)
         var row = root.displayRow(entry, detail, root.searchScore(entry, query))
-        row.shortcut = root.shortcutFor(entry)
         if (entry.parent === active) currentRows.push(row)
         else drilldownRows.push(row)
       }
@@ -811,13 +829,14 @@ Item {
       }
       rows = currentRows.concat(drilldownRows)
     } else {
+      // A Alt stand-in shows in place of its row, never beside it.
+      var altVariants = MenuModel.altVariantIds(root.items, root.itemOrder)
       for (var j = 0; j < root.itemOrder.length; j++) {
         var child = root.item(root.itemOrder[j])
         if (!child || child.parent !== active) continue
+        if (altVariants[child.id]) continue
         if (!root.isVisible(child)) continue
-        var childRow = root.displayRow(child, child.description, child.order)
-        childRow.shortcut = root.shortcutFor(child)
-        rows.push(childRow)
+        rows.push(root.displayRow(child, child.description, child.order))
       }
 
       // DesktopEntries can reorder its values when an application starts.
@@ -837,7 +856,10 @@ Item {
       }
     }
 
-    for (var k = 0; k < rows.length; k++) displayModel.append(rows[k])
+    for (var h = 0; h < rows.length; h++) rows[h].shortcut = root.rowShortcut(rows[h])
+
+    root.displayRows = rows
+    if (rows.length > 0) displayModel.append(rows)
     layoutSerial += 1
 
     root.settleCursor()
@@ -845,6 +867,55 @@ Item {
     Qt.callLater(function() {
       if (displayModel.count > 0) root.revealCursor()
     })
+  }
+
+  // Keycap: the index depends on the bindings and on the whole item set, so it
+  // is cached and rebuilt only when either actually moves.
+  function ensureShortcutIndex() {
+    var stamp = root.shortcutsSerial + ":" + root.itemsSerial
+    if (stamp === root.shortcutIndexStamp) return
+    root.shortcutIndexStamp = stamp
+    root.shortcutByItem = MenuModel.shortcutIndex(root.items, root.itemOrder, root.shortcuts)
+  }
+
+  function shortcutForId(id) {
+    return MenuModel.shortcutLookup(root.shortcutByItem, id)
+  }
+
+  // A disabled row cannot be run, so it carries no hint.
+  function rowShortcut(row) {
+    if (!row || row.disabled || row.kind === "dmenu") return ""
+    return root.shortcutForId(row.itemId)
+  }
+
+  // New bindings on rows already on screen: only the hint role changes, so
+  // the list keeps its delegates, cursor and scroll position.
+  function refreshShortcutRoles() {
+    if (root.dmenuActive || !root.rowsLoaded) return
+    root.ensureShortcutIndex()
+    var rows = root.displayRows
+    for (var i = 0; i < displayModel.count && i < rows.length; i++) {
+      var next = root.rowShortcut(rows[i])
+      if (rows[i].shortcut === next) continue
+      rows[i].shortcut = next
+      displayModel.setProperty(i, "shortcut", next)
+    }
+  }
+
+  function loadShortcuts() {
+    if (root.pluginDir.length === 0) return
+    if (shortcutProc.running) {
+      root.shortcutsPending = true
+      return
+    }
+    root.shortcutsPending = false
+    shortcutProc.overflowed = false
+    shortcutProc.collected = ""
+    // Set here, not bound: the manifest (and with it pluginDir) arrives after
+    // the component completes, and a binding could still hold "/bin/..." when
+    // onPluginDirChanged starts the first run.
+    shortcutProc.command = ["bash", root.pluginDir + "/bin/keycap-resolve"]
+    shortcutProc.running = true
   }
 
   // Contain alone parks the cursor row flush with the viewport edge, hiding
@@ -903,6 +974,9 @@ Item {
     if (fromPointer) pointerGate.allowInitialSample()
     else root.disarmPointer()
     root.rebuildDisplay()
+    // A pointer that jumps onto a row and clicks in one event gets no hover on
+    // the new row under it, so select that row from the click's own point.
+    if (fromPointer && fromPointer.x !== undefined) root.selectUnderPointer(fromPointer)
     root.invalidateVolatileProvider(id)
     root.loadProviderForMenu(id)
   }
@@ -931,6 +1005,15 @@ Item {
       }
       if (index < 0 || index >= displayModel.count) return
       var picked = displayModel.get(index)
+      if (root.mode === "keybindings") {
+        var kbEntry = root.keybindingsEntries[Number(picked.itemId.substring(6))]
+        applySerial = requestSerial
+        opened = false
+        filterText = ""
+        if (kbEntry && kbEntry.dispatcher)
+          Util.execArgv(["omarchy-menu-keybindings", "--dispatch", kbEntry.dispatcher, kbEntry.arg])
+        return
+      }
       if (root.dmenuMultiple) {
         if (picked.itemId === "dmenu.apply") {
           root.applyDmenuSelection(JSON.stringify(MenuModel.dmenuSelections(root.dmenuOptions, root.dmenuSelected)))
@@ -963,8 +1046,14 @@ Item {
       filterText = ""
       if (root.appLibrary) root.appLibrary.launch(appId, label)
     } else {
-      root.applySelected(row.itemId, row.action)
+      var variant = root.altHeld ? root.altVariantFor(row.itemId) : null
+      if (variant) root.applySelected(variant.id, variant.action)
+      else root.applySelected(row.itemId, row.action)
     }
+  }
+
+  function altVariantFor(id) {
+    return MenuModel.altVariant(root.items, root.whenResults, root.disabledResults, root.item(id))
   }
 
   function requestDeleteSelected() {
@@ -989,7 +1078,11 @@ Item {
     root.deleteConfirmOpen = false
     root.deleteTarget = null
     if (!target) return
-    root.cancel()
+    // The menu stays open: the app drops out of the list once it is gone, and
+    // only an uninstall that needs a terminal closes it.
+    deleteConfirm.selectedIndex = 1
+    root.disarmPointer()
+    Qt.callLater(function() { filterInput.forceActiveFocus() })
     if (root.appLibrary) root.appLibrary.remove(target.appId, target.label)
   }
 
@@ -1013,9 +1106,11 @@ Item {
     if (root.dmenuActive) root.finishRequest(null)
     opened = false
     filterText = ""
+    altHeld = false
   }
 
   function openExistingMenu(initialMenu) {
+    altHeld = false
     requestSerial += 1
     mode = "menu"
     requestActive = false
@@ -1068,6 +1163,54 @@ Item {
 
     Qt.callLater(function() { filterInput.forceActiveFocus() })
   }
+
+  function keybindingsTitle() {
+    var entry = root.item("learn.keybindings")
+    return (entry && entry.label) ? entry.label : "Keybindings"
+  }
+
+  function refreshKeybindings() {
+    if (keybindingsProc.running) {
+      root.keybindingsRefreshPending = true
+      return
+    }
+    root.keybindingsRefreshPending = false
+    keybindingsProc.collected = ""
+    keybindingsProc.command = ["omarchy-menu-keybindings", "--records"]
+    keybindingsProc.running = true
+  }
+
+  function openKeybindings() {
+    altHeld = false
+    requestSerial += 1
+    mode = "keybindings"
+    dmenuPrompt = root.keybindingsTitle()
+    dmenuOptions = root.keybindingsOptions
+    dmenuMultiple = false
+    dmenuOnChange = []
+    dmenuChangeKey = ""
+    dmenuSelected = []
+    dmenuSaved = []
+    selectionFile = ""
+    doneFile = ""
+    requestActive = false
+    dmenuWidth = 800
+    dmenuMaxHeight = 500
+    activeMenu = "root"
+    navStack = []
+    filterText = ""
+    selectedIndex = 0
+    cursorActive = true
+    panel.cardTop = -1
+    panel.maxRowsHeight = -1
+    root.disarmPointer()
+    opened = true
+    rebuildDisplay()
+    keybindingsPreloadTimer.stop()
+    root.refreshKeybindings()
+
+    Qt.callLater(function() { filterInput.forceActiveFocus() })
+  }
   ListModel { id: displayModel }
 
   // ----------------------------------------------------------- route surface
@@ -1103,6 +1246,14 @@ Item {
     pointerGate.reset()
   }
 
+  function selectUnderPointer(point) {
+    resultList.forceLayout()
+    var at = resultList.contentItem.mapFromItem(null, point.x, point.y)
+    var index = resultList.indexAt(at.x, at.y)
+    var item = resultList.itemAtIndex(index)
+    if (item) root.selectFromPointer(index, item, item.mapFromItem(null, point.x, point.y))
+  }
+
   function selectFromPointer(index, item, mouse) {
     if (!pointerGate.moved(item, mouse)) return
     if (!root.rowSelectable(index)) return
@@ -1125,53 +1276,6 @@ Item {
         if (root.filterText.trim()) root.loadProvidersForSearch()
       }
       root.startNextProvider()
-    }
-  }
-
-  // Answers from a cache keyed on the replayed bindings, the desktop entries,
-  // the default browser and the terminal list, so repeat opens cost
-  // milliseconds and a rebind is picked up on the next one.
-  Process {
-    id: shortcutProc
-    property string collected: ""
-    // Run by a plain (non-login) bash: a login shell would read the profile,
-    // cost time on every open, and anything the profile prints would corrupt
-    // the JSON. Not exec'd directly: the shell host failed to start the script
-    // that way ("binary could not be found") although it is executable.
-    command: ["bash", root.pluginDir + "/bin/keycap-resolve"]
-    // The resolver caps its own output, but this process is long-lived and the
-    // one reading it, so the ceiling is enforced on this side too: past it the
-    // batch is abandoned rather than accumulated.
-    readonly property int maxBytes: 524288
-    property bool overflowed: false
-    stdout: SplitParser {
-      onRead: function(data) {
-        if (shortcutProc.overflowed) return
-        if (shortcutProc.collected.length + data.length > shortcutProc.maxBytes) {
-          shortcutProc.overflowed = true
-          shortcutProc.collected = ""
-          console.warn("keycap: resolver output exceeded " + shortcutProc.maxBytes + " bytes, ignoring it")
-          return
-        }
-        shortcutProc.collected += data + "\n"
-      }
-    }
-    onExited: function(exitCode, exitStatus) {
-      // A failed, killed or garbled run keeps the hints already on screen
-      // rather than wiping them: only a clean, well-formed answer replaces them.
-      var parsed = null
-      if (exitCode === 0 && exitStatus === 0 && !shortcutProc.overflowed) {
-        try { parsed = JSON.parse(shortcutProc.collected) } catch (e) { parsed = null }
-      }
-      shortcutProc.overflowed = false
-      shortcutProc.collected = ""
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        if (exitCode !== 0) console.warn("keycap: resolver exited with " + exitCode + ", keeping the previous hints")
-        return
-      }
-      root.shortcuts = parsed
-      root.shortcutsSerial += 1
-      if (root.opened) root.rebuildDisplay()
     }
   }
 
@@ -1243,6 +1347,119 @@ Item {
     }
   }
 
+  // Keep keybinding records warm in memory so SUPER+K opens on the first frame
+  // with no subprocess in the open path. Preloaded once after startup settles
+  // and refreshed on Hyprland config/layout changes or language switches.
+  Process {
+    id: keybindingsProc
+    property string collected: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: keybindingsProc.collected = text
+    }
+    onExited: function(exitCode, exitStatus) {
+      if (exitCode === 0 && exitStatus === 0 && keybindingsProc.collected.length > 0) {
+        var firstLoad = !root.keybindingsLoaded
+        if (keybindingsProc.collected !== root.keybindingsRaw) {
+          var parsed = MenuModel.parseKeybindingsRecords(keybindingsProc.collected)
+          root.keybindingsRaw = keybindingsProc.collected
+          root.keybindingsEntries = parsed.entries
+          root.keybindingsOptions = parsed.options
+          root.keybindingsLoaded = true
+          if (root.opened && root.mode === "keybindings") {
+            if (firstLoad) {
+              panel.cardTop = -1
+              panel.maxRowsHeight = -1
+            }
+            root.dmenuOptions = root.keybindingsOptions
+            root.rebuildDisplay()
+          }
+        } else if (firstLoad) {
+          root.keybindingsLoaded = true
+        }
+      }
+      if (root.keybindingsRefreshPending) Qt.callLater(function() { root.refreshKeybindings() })
+    }
+  }
+
+  // Keycap: the resolver answers from a cache keyed on the replayed bindings,
+  // the desktop entries, the default browser and the terminal list, so repeat
+  // opens cost milliseconds and a rebind is picked up on the next one. Run by
+  // a plain (non-login) bash: a login shell would read the profile, cost time
+  // on every open, and anything the profile prints would corrupt the JSON.
+  // Not exec'd directly: the shell host failed to start the script that way
+  // ("binary could not be found") although it is executable. The command is
+  // set by loadShortcuts.
+  Process {
+    id: shortcutProc
+    property string collected: ""
+    // The resolver caps its own output, but this process is long-lived and the
+    // one reading it, so the ceiling is enforced on this side too: past it the
+    // batch is abandoned rather than accumulated.
+    readonly property int maxBytes: 524288
+    property bool overflowed: false
+    stdout: SplitParser {
+      onRead: function(data) {
+        if (shortcutProc.overflowed) return
+        if (shortcutProc.collected.length + data.length > shortcutProc.maxBytes) {
+          shortcutProc.overflowed = true
+          shortcutProc.collected = ""
+          console.warn("keycap: resolver output exceeded " + shortcutProc.maxBytes + " bytes, ignoring it")
+          return
+        }
+        shortcutProc.collected += data + "\n"
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      // A failed, killed or garbled run keeps the hints already on screen
+      // rather than wiping them: only a clean, well-formed answer replaces them.
+      var raw = shortcutProc.collected
+      var parsed = null
+      if (exitCode === 0 && exitStatus === 0 && !shortcutProc.overflowed) {
+        try { parsed = JSON.parse(raw) } catch (e) { parsed = null }
+      }
+      shortcutProc.overflowed = false
+      shortcutProc.collected = ""
+      if (root.shortcutsPending) Qt.callLater(function() { root.loadShortcuts() })
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        console.warn("keycap: resolver exited with " + exitCode + " and no usable answer, keeping the previous hints")
+        return
+      }
+      if (raw === root.shortcutsRaw) return
+      root.shortcutsRaw = raw
+      root.shortcuts = parsed
+      root.shortcutsSerial += 1
+      if (root.opened) root.refreshShortcutRoles()
+    }
+  }
+
+  Timer {
+    id: keybindingsPreloadTimer
+    interval: 1000
+    repeat: false
+    running: true
+    onTriggered: root.refreshKeybindings()
+  }
+
+  Timer {
+    id: keybindingsRefreshTimer
+    interval: 250
+    repeat: false
+    onTriggered: root.refreshKeybindings()
+  }
+
+  Connections {
+    target: Hyprland
+    function onRawEvent(event) {
+      if (!event || !event.name) return
+      var name = String(event.name)
+      if (name === "configreloaded" || name.indexOf("activelayout") !== -1)
+        keybindingsRefreshTimer.restart()
+      // Keycap: a rebind shows on the menu already open, not only the next one.
+      if (name === "configreloaded") root.loadShortcuts()
+    }
+  }
+
   PointerMoveGate {
     id: pointerGate
     referenceItem: card
@@ -1252,6 +1469,9 @@ Item {
     target: root.appLibrary
     function onAppsChanged() {
       if (root.providersLoaded["apps"]) root.mergeAppRows()
+    }
+    function onRemovalNeedsTerminal() {
+      if (root.opened) root.cancel()
     }
   }
 
@@ -1263,7 +1483,7 @@ Item {
     path: root.defaultMenuPath
     watchChanges: true
     printErrors: false
-    onLoaded: { root.defaultMenuItems = root.parseMenuJsonc(text()); root.defaultMenuSettled = true; root.rebuildItemsFromSources() }
+    onLoaded: { root.defaultMenuItems = MenuModel.keepMenuRows(root.defaultMenuItems, text(), true); root.defaultMenuSettled = true; root.rebuildItemsFromSources() }
     // A user file that loaded first held its evaluation for this one.
     onLoadFailed: { root.defaultMenuSettled = true; if (root.userMenuSettled) root.evaluateGuards() }
     onFileChanged: reload()
@@ -1274,7 +1494,7 @@ Item {
     path: root.userMenuPath
     watchChanges: true
     printErrors: false
-    onLoaded: { root.userMenuItems = root.parseMenuJsonc(text()); root.userMenuSettled = true; root.rebuildItemsFromSources() }
+    onLoaded: { root.userMenuItems = MenuModel.keepMenuRows(root.userMenuItems, text(), false); root.userMenuSettled = true; root.rebuildItemsFromSources() }
     onLoadFailed: { root.userMenuItems = []; root.userMenuSettled = true; root.rebuildItemsFromSources() }
     onFileChanged: reload()
   }
@@ -1398,6 +1618,7 @@ Item {
     readonly property int centeredTop: Math.max(Style.gapsOut, Math.round((height - root.cardHeight) / 2))
     readonly property int effectiveCardTop: cardTop >= 0 ? cardTop : centeredTop
     function freezeCardTop() {
+      if (root.mode === "keybindings" && !root.keybindingsLoaded) return
       if (shown && cardTop < 0) {
         cardTop = effectiveCardTop
         maxRowsHeight = root.visibleRowsHeight
@@ -1427,7 +1648,15 @@ Item {
       borderSpec: root.borderSpec
       padding: root.contentMargin
 
-      MouseArea { anchors.fill: parent; onClicked: {} }
+      MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.BackButton
+        onClicked: function(mouse) {
+          if (!root.deleteConfirmOpen && (mouse.button === Qt.RightButton || mouse.button === Qt.BackButton)) {
+            root.goBack()
+          }
+        }
+      }
 
       Item {
         id: keyCatcher
@@ -1435,7 +1664,13 @@ Item {
         z: root.deleteConfirmOpen ? 20 : 0
 
         // Focus is on filterInput, which forwards every key here first.
+        Keys.onReleased: function(event) {
+          if (event.key === Qt.Key_Alt) root.altHeld = false
+        }
+
         Keys.onPressed: function(event) {
+          root.altHeld = event.key === Qt.Key_Alt || (event.modifiers & Qt.AltModifier) !== 0
+
           if (root.deleteConfirmOpen) {
             // Swallow the rest too, or it would type into the search line behind the dialog.
             deleteConfirm.handleKey(event)
@@ -1512,9 +1747,25 @@ Item {
           radius: root.cornerRadius
           color: "transparent"
 
+          PanelActionButton {
+            id: backButton
+            visible: root.activeMenu !== "root"
+            enabled: !root.deleteConfirmOpen
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            iconText: Commons.I18n.rightToLeft ? "→" : "←"
+            tooltipText: Commons.I18n.t("common.back")
+            foreground: Util.alpha(root.foreground, 0.55)
+            hoverColor: root.selectedText
+            fontFamily: root.fontFamily
+            fontSize: Style.font.heading
+            onClicked: root.goBack()
+          }
+
           FilterInput {
             id: filterInput
-            anchors.left: parent.left
+            anchors.left: backButton.visible ? backButton.right : parent.left
+            anchors.leftMargin: backButton.visible ? Style.spacing.sm : 0
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             keyHandler: keyCatcher
@@ -1554,13 +1805,9 @@ Item {
             boundsBehavior: Flickable.StopAtBounds
 
             WheelHandler {
+              acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
               target: null
-              onWheel: function(event) {
-                var delta = event.pixelDelta.y || event.angleDelta.y / 120 * root.rowHeightForDetail("") * 3
-                var bottom = resultList.originY + Math.max(0, resultList.contentHeight - resultList.height)
-                resultList.contentY = Math.max(resultList.originY, Math.min(bottom, resultList.contentY - delta))
-                event.accepted = true
-              }
+              onWheel: function(event) { Util.wheelScroll(resultList, event, root.rowHeightForDetail("") * 3) }
             }
 
             section.property: "section"
@@ -1606,10 +1853,12 @@ Item {
               readonly property bool hasIcon: row.icon.length > 0 || row.isApp
 
               width: ListView.view.width
-              height: root.rowHeightForDetail(row.detail)
+              height: root.rowHeightForDetail(row.itemId, row.detail)
               // Faded: the row is here to say the software is already
               // installed, not to be picked.
               opacity: row.disabled ? 0.4 : 1
+              // The entry standing in for this row while Alt is held.
+              readonly property var altVariant: root.altHeld && row.kind === "action" ? root.altVariantFor(row.itemId) : null
               radius: root.cornerRadius
               color: row.hasCursor ? root.selectedBackground : "transparent"
               borderSpec: row.hasCursor ? root.selectedBorderSpec : Border.none()
@@ -1629,9 +1878,10 @@ Item {
                 id: iconText
                 textFormat: Text.PlainText
                 visible: row.hasIcon && !row.isApp
-                text: row.icon
+                readonly property string glyphFont: row.altVariant ? row.altVariant.iconFont : row.iconFont
+                text: row.altVariant ? row.altVariant.icon : row.icon
                 color: row.hasCursor ? root.selectedText : root.foreground
-                font.family: row.iconFont.length > 0 ? row.iconFont : root.fontFamily
+                font.family: glyphFont.length > 0 ? glyphFont : root.fontFamily
                 font.pixelSize: Style.font.iconLarge
                 width: Style.space(36)
                 horizontalAlignment: Text.AlignHCenter
@@ -1639,6 +1889,18 @@ Item {
                 anchors.left: parent.left
                 anchors.leftMargin: root.rowReservedBorderLeft + Style.space(8)
                 y: contentColumn.y + labelText.y + (labelText.height - height) / 2
+
+                // Nerd Font icons overhang their advance to the right, so centre
+                // the ink instead, measured large as OpticalGlyph does.
+                TextMetrics {
+                  id: iconMetrics
+                  font.family: iconText.font.family
+                  font.pixelSize: iconText.font.pixelSize * 100
+                  text: iconText.text
+                }
+                transform: Translate {
+                  x: Math.round((iconMetrics.advanceWidth / 2 - (iconMetrics.tightBoundingRect.x + iconMetrics.tightBoundingRect.width / 2)) / 100)
+                }
               }
 
               Image {
@@ -1658,17 +1920,25 @@ Item {
                 y: contentColumn.y + labelText.y + (labelText.height - height) / 2
               }
 
-              // The hint sits between the label and the chevron, so the label
-              // elides against it rather than running underneath.
+              HoverHandler { id: rowHover }
+
+              // Keycap: the binding hint sits between the label and the
+              // chevron (or the uninstall button), so the label elides against
+              // it rather than running underneath. Capped at 40% of the row;
+              // a longer combo loses its modifiers first, never the key.
               Text {
                 id: shortcutText
-                visible: row.shortcut.length > 0
-                text: row.shortcut
+                textFormat: Text.PlainText
+                // MenuModel.altVariant never hands back a disabled stand-in.
+                text: row.altVariant ? root.shortcutForId(row.altVariant.id) : (row.disabled ? "" : row.shortcut)
+                visible: text.length > 0 && !root.isSnapshotRow(row.itemId)
+                width: Math.min(implicitWidth, Math.round(row.width * 0.4))
+                elide: Text.ElideLeft
                 color: row.hasCursor ? root.selectedText : root.foreground
                 opacity: row.hasCursor ? 0.7 : 0.4
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
-                anchors.right: trail.left
+                anchors.right: row.isApp ? uninstallButton.left : trail.left
                 anchors.rightMargin: Style.space(4)
                 y: contentColumn.y + labelText.y + (labelText.height - height) / 2
               }
@@ -1677,8 +1947,8 @@ Item {
                 id: contentColumn
                 anchors.left: row.hasIcon ? iconText.right : parent.left
                 anchors.leftMargin: row.hasIcon ? Style.space(6) : root.rowReservedBorderLeft + Style.space(18)
-                anchors.right: shortcutText.visible ? shortcutText.left : trail.left
-                anchors.rightMargin: Style.space(6)
+                anchors.right: shortcutText.visible ? shortcutText.left : (row.isApp ? uninstallButton.left : (root.isSnapshotRow(row.itemId) ? parent.right : trail.left))
+                anchors.rightMargin: root.isSnapshotRow(row.itemId) ? root.rowReservedBorderRight + Style.space(8) : Style.space(6)
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: Style.space(3)
 
@@ -1686,7 +1956,7 @@ Item {
                   id: labelText
                   textFormat: Text.PlainText
                   width: parent.width
-                  text: row.label
+                  text: row.altVariant ? root.labelFor(row.altVariant) : row.label
                   color: row.hasCursor ? root.selectedText : root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.heading
@@ -1699,9 +1969,9 @@ Item {
                   width: parent.width
                   // A parent path's separator points along the reading direction.
                   text: Commons.I18n.rightToLeft && row.kind !== "dmenu" ? row.detail.replace(/ › /g, " ‹ ") : row.detail
-                  visible: (root.filterText || row.kind === "dmenu") && row.detail.length > 0
+                  visible: root.showsDetail(row.itemId, row.detail)
                   color: root.foreground
-                  opacity: 0.52
+                  opacity: root.isSnapshotRow(row.itemId) ? 0.85 : 0.52
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.bodySmall
                   elide: Text.ElideRight
@@ -1751,12 +2021,27 @@ Item {
                 onPositionChanged: function(mouse) {
                   root.selectFromPointer(row.index, row, mouse)
                 }
-                onClicked: {
+                onClicked: function(mouse) {
                   if (row.disabled) return
+                  root.altHeld = (mouse.modifiers & Qt.AltModifier) !== 0
                   root.cursorActive = true
                   root.selectedIndex = row.index
-                  root.activateIndex(row.index, true)
+                  root.activateIndex(row.index, mouseArea.mapToItem(null, mouse.x, mouse.y))
                 }
+              }
+
+              PanelActionButton {
+                id: uninstallButton
+                visible: row.isApp && !row.disabled && row.hasCursor && rowHover.hovered && !root.deleteConfirmOpen
+                anchors.right: parent.right
+                anchors.rightMargin: root.rowReservedBorderRight + Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                iconText: "󰆴"
+                tooltipText: Commons.I18n.t("common.uninstall")
+                foreground: Util.alpha(root.selectedText, 0.55)
+                hoverColor: Commons.Color.urgent
+                fontFamily: root.fontFamily
+                onClicked: root.requestDeleteSelected()
               }
             }
           }
@@ -1800,7 +2085,7 @@ Item {
           Column {
             anchors.centerIn: parent
             spacing: Style.space(8)
-            visible: displayModel.count === 0 && root.mode !== "input"
+            visible: displayModel.count === 0 && root.mode !== "input" && !(root.mode === "keybindings" && keybindingsProc.running && !root.keybindingsLoaded)
 
             Text {
               text: "󰈉"

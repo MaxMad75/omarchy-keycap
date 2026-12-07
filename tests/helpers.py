@@ -28,9 +28,12 @@ def lua_string(value):
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def fake_keybindings_script(rows, heredoc_line="    lua -E - <<'LUA'"):
-    """A stand-in for omarchy-menu-keybindings whose shim prints `rows`."""
-    lines = []
+def fake_keybindings_script(rows, heredoc_line="    lua -E - <<'LUA'", extra_lua=""):
+    """A stand-in for omarchy-menu-keybindings whose shim prints `rows`.
+
+    extra_lua runs first, inside the shim, the way a user's config would.
+    """
+    lines = [extra_lua] if extra_lua else []
     for row in rows:
         fields = ", ".join(lua_string(str(field)) for field in row)
         lines.append('print(table.concat({ %s }, "\\t"))' % fields)
@@ -57,12 +60,20 @@ class Sandbox:
         self.data_home = os.path.join(self.home, ".local", "share")
         self.config_home = os.path.join(self.home, ".config")
         self.cache_home = os.path.join(self.root, "cache")
+        self.state_home = os.path.join(self.home, ".local", "state")
         self.data_dir = os.path.join(self.root, "usr-share")
+        self.omarchy = os.path.join(self.root, "omarchy")
+        self.hypr = os.path.join(self.home, ".config", "hypr")
         self.apps = os.path.join(self.data_home, "applications")
-        for path in (self.bin, self.apps, self.config_home, self.data_dir):
-            os.makedirs(path)
+        for path in (self.bin, self.apps, self.config_home, self.data_dir, self.hypr,
+                     os.path.join(self.omarchy, "default", "hypr")):
+            os.makedirs(path, exist_ok=True)
         self.browser = "chromium.desktop"
         self.write_xdg_settings()
+        # No live compositor: the layout is unknown unless a test sets one, so
+        # code: keys fall back to the US table, or to whatever xkbcli compiles
+        # with no layout given (us).
+        self.set_layout(None)
 
     def cleanup(self):
         shutil.rmtree(self.root, ignore_errors=True)
@@ -79,10 +90,37 @@ class Sandbox:
             "xdg-settings", "#!/bin/sh\necho %s\n" % self.browser
         )
 
-    def set_binds(self, rows, heredoc_line="    lua -E - <<'LUA'"):
+    def set_layout(self, layout, variant=""):
+        """A fake hyprctl reporting `layout`, or failing like a missing one."""
+        if layout is None:
+            self.write_executable("hyprctl", "#!/bin/sh\nexit 1\n")
+            return
         self.write_executable(
-            "omarchy-menu-keybindings", fake_keybindings_script(rows, heredoc_line)
+            "hyprctl",
+            "#!/bin/sh\n"
+            "echo '{\"option\": \"input:kb_layout\", \"str\": \"%s\", \"set\": true }'\n"
+            "echo '{\"option\": \"input:kb_variant\", \"str\": \"%s\", \"set\": true }'\n"
+            % (layout, variant),
         )
+
+    def set_binds(self, rows, heredoc_line="    lua -E - <<'LUA'", extra_lua=""):
+        self.write_executable(
+            "omarchy-menu-keybindings",
+            fake_keybindings_script(rows, heredoc_line, extra_lua),
+        )
+
+    def set_shim(self, lua):
+        """A fake omarchy-menu-keybindings whose shim is exactly `lua`."""
+        self.write_executable(
+            "omarchy-menu-keybindings",
+            "#!/bin/bash\nf() {\n  timeout 10 lua -E - <<'LUA'\n%s\nLUA\n}\n" % lua,
+        )
+
+    def write_file(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write(text)
+        return path
 
     def add_desktop(self, desktop_id, name, exec_line, extra="", directory=None):
         path = os.path.join(directory or self.apps, desktop_id + ".desktop")
@@ -102,24 +140,26 @@ class Sandbox:
             "XDG_CONFIG_DIRS": os.path.join(self.root, "etc-xdg"),
             "XDG_DATA_HOME": self.data_home,
             "XDG_DATA_DIRS": self.data_dir,
+            "XDG_STATE_HOME": self.state_home,
+            "OMARCHY_PATH": self.omarchy,
             "PYTHONDONTWRITEBYTECODE": "1",
             "LC_ALL": "C.UTF-8",
         }
         return env
 
-    def run(self, *args, cwd=None, script=RESOLVER):
+    def run(self, *args, cwd=None, script=RESOLVER, env=None):
         result = subprocess.run(
             ["bash", script, *args],
             cwd=cwd or self.root,
-            env=self.env(),
+            env=dict(self.env(), **(env or {})),
             capture_output=True,
             text=True,
             timeout=60,
         )
         return result
 
-    def resolve(self, *args, cwd=None, script=RESOLVER):
-        result = self.run(*args, cwd=cwd, script=script)
+    def resolve(self, *args, cwd=None, script=RESOLVER, env=None):
+        result = self.run(*args, cwd=cwd, script=script, env=env)
         if result.returncode != 0:
             raise AssertionError("resolver failed: %r" % (result,))
         return json.loads(result.stdout)
@@ -129,6 +169,9 @@ class Sandbox:
         if not os.path.isdir(directory):
             return []
         return sorted(name for name in os.listdir(directory) if name.endswith(".json"))
+
+    def cache_dir(self):
+        return os.path.join(self.cache_home, "omarchy", "keycap")
 
 
 class SandboxTestCase(unittest.TestCase):

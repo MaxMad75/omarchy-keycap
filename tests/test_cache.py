@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -9,18 +10,19 @@ import tempfile
 import time
 import unittest
 
-from helpers import CACHE_HELPER, SandboxTestCase
+from helpers import CACHE_HELPER, RESOLVER, SandboxTestCase
 
 SUPER, CTRL = 64, 4
 VALID = {"byApp": {}, "byCmd": {}, "byRoute": {"capture": "Super+Ctrl+C"}, "byName": {}}
 
 
-def helper(*args):
+def helper(*args, timeout=30):
     return subprocess.run(
         [sys.executable, CACHE_HELPER, *args],
         capture_output=True,
         text=True,
         env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+        timeout=timeout,
     )
 
 
@@ -99,6 +101,68 @@ class CacheHelper(unittest.TestCase):
         with open(victim) as handle:
             self.assertEqual(handle.read(), "untouched")
 
+    def test_read_refuses_wrong_value_shapes(self):
+        target = os.path.join(self.tmp, "entry.json")
+        bad = [
+            dict(VALID, byApp="x"),
+            dict(VALID, byCmd=[]),
+            dict(VALID, byName={"k": 1}),
+            dict(VALID, byRoute={"k": {"nested": "x"}}),
+        ]
+        for body in bad:
+            with open(target, "w") as handle:
+                json.dump(body, handle)
+            result = helper("read", target)
+            self.assertNotEqual(result.returncode, 0, body)
+            self.assertEqual(result.stdout, "")
+
+    def test_read_refuses_a_fifo_without_blocking(self):
+        target = os.path.join(self.tmp, "entry.json")
+        os.mkfifo(target, 0o600)
+        result = helper("read", target, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+    def test_read_refuses_oversized_and_empty(self):
+        target = os.path.join(self.tmp, "entry.json")
+        padded = json.dumps(dict(VALID, byName={"pad": "x" * (1024 * 1024)}))
+        for body in (padded, ""):
+            with open(target, "w") as handle:
+                handle.write(body)
+            result = helper("read", target)
+            self.assertNotEqual(result.returncode, 0, len(body))
+            self.assertEqual(result.stdout, "")
+
+    def test_read_and_write_refuse_a_shared_directory(self):
+        shared = os.path.join(self.tmp, "shared")
+        os.mkdir(shared)
+        target = os.path.join(shared, "entry.json")
+        with open(target, "w") as handle:
+            json.dump(VALID, handle)
+        os.chmod(shared, 0o755)
+        self.assertNotEqual(helper("read", target).returncode, 0)
+        self.assertNotEqual(helper("write", os.path.join(shared, "new.json"),
+                                   self.write_source(json.dumps(VALID))).returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(shared, "new.json")))
+
+    def test_read_and_write_refuse_a_symlinked_directory(self):
+        real = os.path.join(self.tmp, "real")
+        os.mkdir(real, 0o700)
+        with open(os.path.join(real, "entry.json"), "w") as handle:
+            json.dump(VALID, handle)
+        link = os.path.join(self.tmp, "link")
+        os.symlink(real, link)
+        self.assertNotEqual(helper("read", os.path.join(link, "entry.json")).returncode, 0)
+        self.assertNotEqual(helper("write", os.path.join(link, "new.json"),
+                                   self.write_source(json.dumps(VALID))).returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(real, "new.json")))
+
+    def test_write_refuses_wrong_shape(self):
+        target = os.path.join(self.tmp, "entry.json")
+        self.assertNotEqual(helper("write", target, self.write_source('{"byApp": {}}')).returncode, 0)
+        self.assertFalse(os.path.exists(target))
+        self.assertEqual([n for n in os.listdir(self.tmp) if n.startswith(".keycap.")], [])
+
 
 class ResolverCacheKey(SandboxTestCase):
     def setUp(self):
@@ -112,6 +176,30 @@ class ResolverCacheKey(SandboxTestCase):
         sb.set_binds(self.binds)
         self.chromium = sb.add_desktop("chromium", "Chromium", "chromium %U")
         sb.add_desktop("foot", "Foot", "foot")
+
+    def shim_runs(self):
+        try:
+            with open(self.runs) as handle:
+                return len(handle.read())
+        except FileNotFoundError:
+            return 0
+
+    def count_shim_runs(self):
+        """Have the fake shim tick a counter file every time it runs."""
+        self.runs = os.path.join(self.sandbox.root, "shim-runs")
+        self.sandbox.set_binds(
+            self.binds,
+            extra_lua='local f = io.open("%s", "a"); f:write("x"); f:close()' % self.runs,
+        )
+
+    def test_a_hit_does_not_replay_the_config(self):
+        sb = self.sandbox
+        self.count_shim_runs()
+        first = sb.resolve()
+        self.assertEqual(self.shim_runs(), 1)
+        self.assertEqual(sb.resolve(), first)
+        self.assertEqual(sb.resolve(), first)
+        self.assertEqual(self.shim_runs(), 1)
 
     def test_fresh_account_gets_a_cache(self):
         sb = self.sandbox
@@ -197,6 +285,79 @@ class ResolverCacheKey(SandboxTestCase):
                 handle.write("Alacritty.desktop\n")
         out = self.assert_key_moves(switch)
         self.assertEqual(out["byApp"].get("Alacritty"), "Super+Enter")
+
+
+    def test_hypr_config_edit_moves_the_key(self):
+        sb = self.sandbox
+        self.count_shim_runs()
+        bindings = sb.write_file(os.path.join(sb.hypr, "bindings.lua"), "-- mine\n")
+
+        def edit():
+            with open(bindings, "a") as handle:
+                handle.write("-- a rebind\n")
+        self.assert_key_moves(edit)
+        self.assertEqual(self.shim_runs(), 2)
+
+    def test_nested_omarchy_default_edit_moves_the_key(self):
+        sb = self.sandbox
+        nested = sb.write_file(
+            os.path.join(sb.omarchy, "default", "hypr", "bindings", "regional", "de.lua"), "-- x\n")
+
+        def edit():
+            with open(nested, "a") as handle:
+                handle.write("-- y\n")
+        self.assert_key_moves(edit)
+
+    def test_toggle_and_defaults_files_move_the_key(self):
+        sb = self.sandbox
+        toggle = sb.write_file(os.path.join(sb.state_home, "omarchy", "toggles", "hypr", "flags.lua"), "return {}\n")
+        dictation = sb.write_file(os.path.join(sb.config_home, "omarchy", "defaults", "dictation"), "F9\n")
+        self.assert_key_moves(lambda: sb.write_file(toggle, "return { x = true }\n"))
+        self.assert_key_moves(lambda: sb.write_file(dictation, "AltGr\n"))
+
+    def test_omarchy_path_moves_the_key(self):
+        sb = self.sandbox
+        sb.resolve()
+        before = sb.cache_entries()
+        other = os.path.join(sb.root, "omarchy-other")
+        os.makedirs(other)
+        sb.resolve(env={"OMARCHY_PATH": other})
+        self.assertNotEqual(before, sb.cache_entries())
+
+    def test_layout_moves_the_key(self):
+        self.assert_key_moves(lambda: self.sandbox.set_layout("de"))
+
+    def test_resolver_change_moves_the_key(self):
+        sb = self.sandbox
+        copy = os.path.join(sb.root, "keycap-bin")
+        os.makedirs(copy)
+        for path in (RESOLVER, CACHE_HELPER):
+            shutil.copy(path, copy)
+        resolver = os.path.join(copy, "keycap-resolve")
+        sb.resolve(script=resolver)
+        before = sb.cache_entries()
+        with open(resolver, "a") as handle:
+            handle.write("# a new version\n")
+        sb.resolve(script=resolver)
+        after = sb.cache_entries()
+        self.assertEqual(len(after), 1)
+        self.assertNotEqual(before, after)
+
+    def test_stale_temporaries_are_pruned(self):
+        sb = self.sandbox
+        sb.resolve()
+        directory = sb.cache_dir()
+        stale = os.path.join(directory, ".keycap.1.dead")
+        fresh = os.path.join(directory, ".keycap.2.live")
+        for path in (stale, fresh):
+            with open(path, "w") as handle:
+                handle.write("{")
+        old = time.time() - 600
+        os.utime(stale, (old, old))
+        self.sandbox.set_layout("de")  # a miss, so the prune runs
+        sb.resolve()
+        self.assertFalse(os.path.exists(stale))
+        self.assertTrue(os.path.exists(fresh))
 
 
 if __name__ == "__main__":

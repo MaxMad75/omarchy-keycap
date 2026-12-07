@@ -5,10 +5,16 @@
     read  <path>           write the cache to stdout; exit 0 only if it passed
     write <path> <source>  publish <source> at <path>
 
-The whole point of this file is the flags on the two open calls.
+The whole point of this file is the flags on the open calls.
 
-Reading opens with O_NOFOLLOW|O_NONBLOCK and then decides everything from
-fstat on that one descriptor. Checking the pathname first and opening it
+Both read and write first open the cache directory itself with
+O_DIRECTORY|O_NOFOLLOW and check that descriptor: a directory this user owns,
+with no group or other access. Every later open, rename and unlink is made
+relative to that descriptor, so the directory cannot be swapped for a symlink
+or another directory between the check and the use.
+
+Reading opens the entry with O_NOFOLLOW|O_NONBLOCK and then decides everything
+from fstat on that one descriptor. Checking the pathname first and opening it
 afterwards leaves a window in which the name can be swapped for a symlink;
 here there is no window, because the kernel refuses the symlink at open time
 and every later check is made against the object actually opened.
@@ -18,6 +24,9 @@ land on a name that already exists, and keeps that descriptor open through
 write, verification and fsync. The pathname is never reopened. Publication is
 os.replace, which swaps the directory entry atomically and replaces a symlink
 sitting at the destination rather than following it.
+
+Only the shape the menu expects is ever read or published: an object holding
+byApp, byCmd, byRoute and byName, each an object of strings.
 """
 
 import json
@@ -30,8 +39,16 @@ REQUIRED_KEYS = ("byApp", "byCmd", "byRoute", "byName")
 CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 
-def ensure_dir(path):
+def private_dir_ok(st):
     """A directory this user owns, that only this user may enter."""
+    return (
+        stat.S_ISDIR(st.st_mode)
+        and st.st_uid == os.geteuid()
+        and not st.st_mode & 0o077
+    )
+
+
+def ensure_dir(path):
     # The parent ($XDG_CACHE_HOME/omarchy) is missing on a fresh account, and
     # os.mkdir alone would then leave the cache off for good. Parents created
     # here are private too; ones that already exist are left as they are.
@@ -53,22 +70,70 @@ def ensure_dir(path):
         st = os.lstat(path)  # lstat: a symlink here must fail, not be followed
     except OSError:
         return 1
+    return 0 if private_dir_ok(st) else 1
 
-    if not stat.S_ISDIR(st.st_mode):
-        return 1
-    if st.st_uid != os.geteuid():
-        return 1
-    if st.st_mode & 0o077:
-        return 1
-    return 0
+
+def open_private_dir(path):
+    """Split path into a checked directory descriptor and a plain entry name.
+
+    Returns (dir_fd, name), or (None, None) if the directory is not private
+    or the name is not a plain file name.
+    """
+    directory, name = os.path.split(path)
+    if not name or name in (".", ".."):
+        return None, None
+    try:
+        dir_fd = os.open(
+            directory or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | CLOEXEC
+        )
+    except OSError:
+        return None, None
+    try:
+        if private_dir_ok(os.fstat(dir_fd)):
+            return dir_fd, name
+    except OSError:
+        pass
+    os.close(dir_fd)
+    return None, None
+
+
+def valid_shape(parsed):
+    if not isinstance(parsed, dict):
+        return False
+    for key in REQUIRED_KEYS:
+        table = parsed.get(key)
+        if not isinstance(table, dict):
+            return False
+        if not all(isinstance(value, str) for value in table.values()):
+            return False
+    return True
+
+
+def parse(body):
+    """The text of body if it is UTF-8 JSON of the expected shape, else None."""
+    try:
+        text = body.decode("utf-8")
+        parsed = json.loads(text)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return text if valid_shape(parsed) else None
 
 
 def read_cache(path):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | CLOEXEC)
-    except OSError:
-        # Missing, or a symlink, or a fifo with no writer: all uncacheable.
+    dir_fd, name = open_private_dir(path)
+    if dir_fd is None:
         return 1
+
+    try:
+        try:
+            fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | CLOEXEC, dir_fd=dir_fd
+            )
+        except OSError:
+            # Missing, or a symlink, or a fifo with no writer: all uncacheable.
+            return 1
+    finally:
+        os.close(dir_fd)
 
     try:
         st = os.fstat(fd)
@@ -95,15 +160,8 @@ def read_cache(path):
     finally:
         os.close(fd)
 
-    try:
-        parsed = json.loads(body)
-        text = body.decode("utf-8")
-    except (ValueError, UnicodeDecodeError):
-        return 1
-
-    if not isinstance(parsed, dict):
-        return 1
-    if any(key not in parsed for key in REQUIRED_KEYS):
+    text = parse(body)
+    if text is None:
         return 1
 
     sys.stdout.write(text)
@@ -121,21 +179,25 @@ def write_cache(path, source):
 
     if not 0 < len(body) <= MAX_BYTES:
         return 1
+    if parse(body) is None:
+        return 1
 
-    directory = os.path.dirname(path) or "."
+    dir_fd, name = open_private_dir(path)
+    if dir_fd is None:
+        return 1
+
     fd = None
     tmp = None
 
     try:
         for _ in range(8):
-            candidate = os.path.join(
-                directory, ".keycap.%d.%s" % (os.getpid(), os.urandom(8).hex())
-            )
+            candidate = ".keycap.%d.%s" % (os.getpid(), os.urandom(8).hex())
             try:
                 fd = os.open(
                     candidate,
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | CLOEXEC,
                     0o600,
+                    dir_fd=dir_fd,
                 )
                 tmp = candidate
                 break
@@ -155,8 +217,12 @@ def write_cache(path, source):
 
         os.close(fd)
         fd = None
-        os.replace(tmp, path)
+        os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         tmp = None
+        try:
+            os.fsync(dir_fd)  # the rename itself survives a crash, too
+        except OSError:
+            pass
         return 0
     except OSError:
         return 1
@@ -168,9 +234,10 @@ def write_cache(path, source):
                 pass
         if tmp is not None:
             try:
-                os.unlink(tmp)
+                os.unlink(tmp, dir_fd=dir_fd)
             except OSError:
                 pass
+        os.close(dir_fd)
 
 
 def main(argv):

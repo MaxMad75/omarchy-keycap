@@ -62,14 +62,18 @@ Run the resolver on its own to see what Keycap will show:
 ~/.config/omarchy/plugins/io.github.maxmad75.keycap/bin/keycap-resolve | jq
 ```
 
-First run takes about a second and a half. After that it answers in ~150 ms
-from a cache keyed on the replayed bindings themselves, every desktop file it
-scans (name, mtime and size, Flatpak export directories included), your
-`mimeapps.list` files and `xdg-terminals.list`. A rebind in
-`~/.config/hypr`, a new or edited app, or a different default browser or
+First run takes about 0.45 s. After that it answers in ~0.08 s from a cache
+keyed on your Hyprland and Omarchy config files (`~/.config/hypr/**/*.lua`,
+`$OMARCHY_PATH/default/hypr/**/*.lua`, toggles, shortcuts, and defaults),
+`OMARCHY_PATH`, the active keyboard layout, the resolver/cache helper/shim
+themselves, every desktop file it scans (name, inode, mtime and size, Flatpak
+export directories included), your `mimeapps.list` files and
+`xdg-terminals.list` — so the config is replayed only on a cache miss. A rebind
+in `~/.config/hypr`, a new or edited app, or a different default browser or
 terminal therefore shows up the next time you open the menu. The key does not
-cover state outside those files (for example `$TERMINAL` or a browser default
-held only in a desktop-specific database); run the resolver with `--no-cache`,
+cover state outside those files (for example `$TERMINAL`, a browser default held
+only in a desktop-specific database, or an app installed without a desktop file
+that the config checks with `cmd_present`); run the resolver with `--no-cache`,
 or clear the cache as below, if a hint looks stale.
 
 ## Install
@@ -110,8 +114,8 @@ rm -rf ~/.cache/omarchy/keycap
 ## Know before you install
 
 **Keycap replaces the Omarchy menu with a fork of it.** The menu is roughly
-1,700 lines of Quickshell QML, and this repository carries a copy rebased on
-Omarchy 4.5.0rc1 (disabled rows, translations, the languages provider,
+2,100 lines of Quickshell QML, and this repository carries a copy rebased on
+Omarchy 4.6.0 (disabled rows, translations, the languages provider,
 multi-select and IME input included). Improvements Omarchy makes to its own menu will not reach you
 while Keycap is enabled, and after a large `omarchy update` the fork can drift.
 If the menu misbehaves after an update, diff it against
@@ -128,22 +132,28 @@ long-lived and shared, so local input is still treated as untrusted:
 
 - All cache I/O goes through [`bin/keycap-cache.py`](bin/keycap-cache.py),
   because the guarantees needed here are open flags the shell cannot express.
-  Reading opens with `O_NOFOLLOW|O_NONBLOCK` and decides everything from
-  `fstat` on that one descriptor — regular file, owned by this user, within
-  1 MiB, parsing to the expected shape. Checking a pathname and opening it
-  afterwards would leave a window in which the name can be swapped for a
-  symlink; there is no window here, because the kernel refuses the symlink at
-  open time. Writing creates its temporary with `O_CREAT|O_EXCL|O_NOFOLLOW`
-  and holds that descriptor through write, verification and `fsync` without
-  ever reopening the name, then publishes with `os.replace`, which swaps the
-  directory entry atomically and replaces a symlink at the destination rather
-  than following it.
+  Reading opens the cache directory with `O_DIRECTORY|O_NOFOLLOW`, verifies
+  it via `fstat` (owned by this user, no group or other access), and opens the
+  cache file relative to that directory descriptor (`O_NOFOLLOW|O_NONBLOCK`),
+  deciding everything from `fstat` on that one descriptor — regular file, owned
+  by this user, within 1 MiB, parsing to the expected `{byApp, byCmd, byRoute,
+  byName}` shape. Checking a pathname and opening it afterwards would leave a
+  window in which the name can be swapped for a symlink; there is no window here,
+  because the kernel refuses the symlink at open time. Writing creates its
+  temporary with `O_CREAT|O_EXCL|O_NOFOLLOW` relative to the verified directory
+  descriptor, holds that descriptor through write, verification and `fsync`
+  without ever reopening the name, then publishes with `os.replace`, which swaps
+  the directory entry atomically and replaces a symlink at the destination
+  rather than following it. Leftover `.keycap.*` temporaries older than 1 minute
+  are pruned automatically.
 - The cache lives in `~/.cache/omarchy/keycap/`, created `0700` and verified
   by `lstat` to be a directory this user owns with no group or other access.
   That is defence in depth; the open flags above are the actual control.
-- The whole resolve runs under a 20 s deadline and every external step under
-  8 s, so a wedged `hyprctl` cannot stall the menu.
-- Bindings, desktop entries, matches and total output are capped, and `Menu.qml`
+- The whole resolve runs under a 20 s deadline, every external step under 8 s,
+  `xdg-settings` under 3 s, and `hyprctl`/`xkbcli` under 2 s, so a wedged
+  process cannot stall the menu. Lua runs inside a private temporary directory.
+- Config files (5,000), desktop entries (5,000), bindings (2,000 lines / 2 MiB),
+  matches (20,000) and total output (512 KiB) are capped, and `Menu.qml`
   enforces its own 512 KiB ceiling on what it will accumulate from the resolver.
 
 Any of these limits being hit yields an empty result, and the menu renders
@@ -151,8 +161,9 @@ exactly as it did before.
 
 ## Requirements
 
-Omarchy 4.5 with `omarchy-shell`. The resolver uses `lua`, `jq`,
-`xdg-settings` and `omarchy-menu-keybindings`, and the cache helper uses
+Omarchy 4.6.0 with `omarchy-shell`. The resolver uses `lua`, `jq`,
+`xdg-settings` and `omarchy-menu-keybindings` (`xkbcli` and `hyprctl` are
+optional, used for layout-aware `code:N` key names), and the cache helper uses
 `python3` — all of which a stock Omarchy install already has (`uwsm`, which
 launches everything on the desktop, depends on python itself). No network
 access, no other external dependencies. If `python3` is missing the cache is
@@ -172,5 +183,5 @@ check also needs `node`.
 ## License
 
 MIT — see [LICENSE](LICENSE). `Menu.qml`, `MenuModel.js` and `BarWidget.qml`
-are derived from the [Omarchy](https://github.com/basecamp/omarchy) menu plugin,
+are derived from the [Omarchy](https://github.com/omacom/omarchy) menu plugin,
 Copyright (c) David Heinemeier Hansson, also MIT; see [NOTICE](NOTICE).
